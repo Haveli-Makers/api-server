@@ -167,7 +167,8 @@ database on startup, with data kept for 14 days.
 | `GET /metrics/ladder?bot=` | One bot right now: open orders, price, grid state, PnL. Takes `exchange=` and `pair=` too |
 | `GET /metrics/accounts` | Accounts an account monitor wrote about in the last day, with its latest update and errors |
 | `GET /metrics/balances?account=&exchange=` | One account's balances now (`latest`) and over the window (`history`) |
-| `GET /metrics/account-orders?account=&exchange=` | One account's open orders now, whoever placed them, and how old that read is |
+| `GET /metrics/account-orders?account=&exchange=` | One account's open orders now, whoever placed them; how its monitor reads the account (`mode`: stream or rest) and how old its last REST check is |
+| `GET /metrics/account-order-history?account=&exchange=&pair=` | One account's orders on one pair over the window, for the orders-vs-price chart: price, one segment per order and price (with how it ended), fills |
 | `GET /metrics/fills?account=&exchange=` | One account's fills in the window, newest first. Takes `pair=` too |
 | `GET /metrics/markets`, `/metrics/feeds`, `/metrics/market` | Order book samples from account monitors and the market recorder: bid, ask, mid, spread, depth, book age |
 
@@ -190,11 +191,12 @@ read (`update_interval`, default 5 s).
 | `grid_level` | Bot, every 5 s (grid strategies) | `bot`, `controller`, `side`, `level` | `price`, `amount`, `state`, `order_id` |
 | `open_order` | Bot, every 5 s, one row per open order | `bot`, `exchange`, `pair`, `side` | `order_id`, `price`, `amount`, `filled`, `level`, `age_s` |
 | `order_event` | Bot, on each order event | `bot`, `exchange`, `pair`, `side`, `event` (`created`, `partially_filled`, `filled`, `cancelled`, `failed`, `expired`) | `order_id`, `price`, `amount`, `level`, `realized_pnl` |
-| `market` | Market recorder, and account monitors (`source=account_monitor`), every second | `exchange`, `pair`, `source` | `best_bid`, `best_ask`, `mid_price`, `spread_pct`, `bid_depth_quote_1_0`, `ask_depth_quote_1_0` (also `0_5`, `2_0` from the recorder), `book_age_s` |
-| `account_balance` | Account monitor, every update (default 5 s), per asset with a balance | `account`, `exchange`, `asset` | `total`, `available` |
-| `account_open_order` | Account monitor, every update: every open order on the account, at the update's time | `account`, `exchange`, `pair`, `side` | `order_id`, `client_order_id`, `price`, `amount`, `filled`, `status`, `created_ms` |
-| `account_fill` | Account monitor, each new trade, at the trade's time | `account`, `exchange`, `pair`, `side`, `trade_id` | `order_id`, `price`, `amount`, `quote_amount`, `fee` |
-| `account_update` | Account monitor, every update | `account`, `exchange` | `balances_ok`, `orders_ok`, `fills_ok`, `assets`, `open_orders`, `new_fills`, `error` |
+| `market` | Market recorder (every second), and account monitors (`source=account_monitor`: when the book changes, at least every 10 s) | `exchange`, `pair`, `source` | `best_bid`, `best_ask`, `mid_price`, `spread_pct`, `bid_depth_quote_1_0`, `ask_depth_quote_1_0` (also `0_5`, `2_0` from the recorder), `book_age_s` |
+| `account_balance` | Account monitor, on every balance message from the account stream, and per asset at each REST read | `account`, `exchange`, `asset` | `total`, `available` |
+| `account_order` | Account monitor, each time an order of a watched pair changes (seen open, filled in part, repriced, closed), and every 30 minutes while it stays open | `account`, `exchange`, `pair`, `side` | `order_id`, `client_order_id`, `status`, `price`, `amount`, `filled`, `avg_price`, `created_ms`, `source` (`stream`, `rest`, `refresh`) |
+| `account_open_order` | Account monitors before 29 Nov 2026, every read: every open order at the read's time (still read for older data) | `account`, `exchange`, `pair`, `side` | `order_id`, `client_order_id`, `price`, `amount`, `filled`, `status`, `created_ms` |
+| `account_fill` | Account monitor, each new trade (from the stream or the trade history), at the trade's time | `account`, `exchange`, `pair`, `side`, `trade_id` | `order_id`, `price`, `amount`, `quote_amount`, `fee` |
+| `account_update` | Account monitor, every REST read (every 60 s with an account stream, every 5 s without) | `account`, `exchange` | `balances_ok`, `orders_ok`, `fills_ok`, `assets`, `open_orders`, `new_fills`, `error`, `mode`, `stream_messages`, `stream_gaps` |
 | `bot_up` | API health watcher, every check | `bot`, `level` | `up` (1 or 0) |
 | `bot_status_change` | API health watcher, on each change | `bot`, `level`, `state` (`up`, `down`, `stopped`, `started`) | `message` |
 

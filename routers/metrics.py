@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from config import settings
 from deps import get_influxdb_client
 from services.influxdb_client import InfluxDBClient, InfluxDBError, InfluxDBUnavailable, QueryTooLarge, parse_time
+from utils.account_order_segments import OPEN_STATUSES, account_order_segments
 from utils.order_segments import FILL_EVENTS, build_segments
 
 router = APIRouter(tags=["Bot Monitoring"], prefix="/metrics")
@@ -282,28 +283,75 @@ async def get_balances(account: str = ACCOUNT, exchange: str = ACCOUNT_EXCHANGE,
 async def get_account_orders(account: str = ACCOUNT, exchange: str = ACCOUNT_EXCHANGE,
                              client: InfluxDBClient = Depends(get_influxdb_client)):
     """
-    The account's open orders now, whoever placed them (any bot, or a person): the rows of the latest update that
-    read them, highest price first, and snapshot_age_s, how old that read is. `error` is the latest update's error.
+    The account's open orders now, whoever placed them (any bot, or a person), highest price first.
+    `mode` is how its account monitor reads the account: "stream" (every change as it happens, checked over REST every
+    minute) or "rest" (a read every few seconds). checked_age_s (also snapshot_age_s) is how old its latest REST read
+    of the open orders is, and `error` the latest read's error.
     """
     where = _account_filter(account, exchange)
-    latest = await _query(client, f"SELECT time, error FROM account_update WHERE {where} "
+    latest = await _query(client, f"SELECT * FROM account_update WHERE {where} "
                                   "AND time > now() - INTERVAL '1 day' ORDER BY time DESC LIMIT 1")
     read = await _query(client, f"SELECT time, open_orders FROM account_update WHERE {where} AND orders_ok = true "
                                 "AND time > now() - INTERVAL '1 day' ORDER BY time DESC LIMIT 1")
-    answer = {"account": account, "exchange": exchange, "orders": [], "snapshot_age_s": None,
-              "error": (latest[0].get("error") or None) if latest else None}
+    mode = latest[0].get("mode") if latest else None
+    answer = {"account": account, "exchange": exchange, "orders": [], "mode": mode, "checked_age_s": None,
+              "snapshot_age_s": None, "error": (latest[0].get("error") or None) if latest else None}
     if not read:
         return answer
     stamp = str(read[0]["time"])
-    answer["snapshot_age_s"] = time.time() - _epoch(stamp)
-    if not read[0].get("open_orders") or not STAMP.match(stamp):
-        return answer
-    # The update's rows share its time, plus one nanosecond per row.
-    at = f"to_timestamp('{stamp.rstrip('Z')}Z')"
-    orders = await _query(client, f"SELECT * FROM account_open_order WHERE {where} AND time >= {at} "
-                                  f"AND time < {at} + INTERVAL '1 millisecond'")
+    answer["checked_age_s"] = answer["snapshot_age_s"] = time.time() - _epoch(stamp)
+    if mode:
+        # Monitors since 29 Nov 2026 write a row per order change, and every open order at least every 30 minutes.
+        statuses = ", ".join(f"'{status}'" for status in sorted(OPEN_STATUSES))
+        orders = await _query(
+            client,
+            "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY order_id ORDER BY time DESC) AS newest "
+            f"FROM account_order WHERE {where} AND time > now() - INTERVAL '2 hours') "
+            f"WHERE newest = 1 AND status IN ({statuses})")
+        orders = [{key: value for key, value in order.items() if key != "newest"} for order in orders]
+    elif read[0].get("open_orders") and STAMP.match(stamp):
+        # Older monitors wrote a snapshot per read: the read's rows share its time, plus one nanosecond per row.
+        at = f"to_timestamp('{stamp.rstrip('Z')}Z')"
+        orders = await _query(client, f"SELECT * FROM account_open_order WHERE {where} AND time >= {at} "
+                                      f"AND time < {at} + INTERVAL '1 millisecond'")
+    else:
+        orders = []
     answer["orders"] = sorted(orders, key=lambda order: -(order.get("price") or 0))
     return answer
+
+
+@router.get("/account-order-history")
+async def get_account_order_history(account: str = ACCOUNT, exchange: str = ACCOUNT_EXCHANGE,
+                                    pair: str = Query(description="The trading pair, e.g. ETH-INR"),
+                                    minutes: int = _minutes(60), end: Optional[datetime] = END,
+                                    client: InfluxDBClient = Depends(get_influxdb_client)):
+    """
+    Everything the account's orders-vs-price chart needs for one pair: the price (best bid, best ask, mid), one
+    segment per order and price (from when it was seen open until it closed, its price changed or now, with how it
+    ended), and the fills. Orders placed by anyone on the account are included.
+    """
+    pair = _name(pair, "pair")
+    where = f"{_account_filter(account, exchange)} AND pair = '{pair}'"
+    window, start, stop = _window(minutes, end)
+    # An order open before the window has a row from at most 30 minutes before it (its refresh row).
+    lookback = _window(min(minutes + 35, MAX_MINUTES), end)[0]
+    rows = await _query(client, "SELECT time, order_id, client_order_id, side, price, amount, filled, status "
+                                f"FROM account_order WHERE {where} AND {lookback} ORDER BY time")
+    bucket = _price_bucket_seconds(minutes)
+    market = f"FROM market WHERE exchange = '{_name(exchange, 'exchange')}' AND pair = '{pair}' AND {window}"
+    if bucket is None:
+        price = await _query(client, f"SELECT time, best_bid, best_ask, mid_price {market} ORDER BY time")
+    else:
+        price = await _query(client, f"SELECT date_bin(INTERVAL '{bucket} seconds', time) AS time, "
+                                     "avg(best_bid) AS best_bid, avg(best_ask) AS best_ask, avg(mid_price) AS mid_price "
+                                     f"{market} GROUP BY 1 ORDER BY 1")
+    fills = await _query(client, "SELECT time, trade_id, order_id, side, price, amount, fee "
+                                 f"FROM account_fill WHERE {where} AND {window} ORDER BY time")
+    segments = account_order_segments([{**row, "time": _epoch(row["time"])} for row in rows], start, stop)
+    for segment in segments:
+        segment["start"], segment["end"] = _iso_epoch(segment["start"]), _iso_epoch(segment["end"])
+    return {"account": account, "exchange": exchange, "pair": pair, "price": price, "segments": segments,
+            "fills": fills}
 
 
 @router.get("/fills")
