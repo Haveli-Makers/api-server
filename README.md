@@ -168,7 +168,7 @@ database on startup, with data kept for 14 days.
 | `GET /metrics/accounts` | Accounts an account monitor wrote about in the last day, with its latest update and errors |
 | `GET /metrics/balances?account=&exchange=` | One account's balances now (`latest`) and over the window (`history`) |
 | `GET /metrics/account-orders?account=&exchange=` | One account's open orders now, whoever placed them; how its monitor reads the account (`mode`: stream or rest) and how old its last REST check is |
-| `GET /metrics/account-order-history?account=&exchange=&pair=` | One account's orders on one pair over the window, for the orders-vs-price chart: price, one segment per order and price (with how it ended), fills |
+| `GET /metrics/account-order-history?account=&exchange=&pair=` | One account's orders on one pair over the window, for the orders-vs-price chart: price, orders and fills. Under an hour, one segment per order and price (with how it ended); from an hour up, each order sampled on a fixed step (`sampled_every_s`: 10 s for an hour, 1 min for 6 hours, 4 min for 24 hours, 12 min for 3 days), since a busy account changes its orders too often to send every change |
 | `GET /metrics/fills?account=&exchange=` | One account's fills in the window, newest first. Takes `pair=` too |
 | `GET /metrics/markets`, `/metrics/feeds`, `/metrics/market` | Order book samples from account monitors and the market recorder: bid, ask, mid, spread, depth, book age |
 

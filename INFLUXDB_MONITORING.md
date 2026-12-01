@@ -78,7 +78,7 @@ to 4320 (3 days), with an optional `end` time (UTC).
 | Group | Endpoints |
 |---|---|
 | Status | `GET /metrics/health`: monitoring on, InfluxDB reachable, the watcher's last check |
-| Accounts | `/metrics/accounts`, `/metrics/balances`, `/metrics/account-orders` (open orders now, whoever placed them), `/metrics/account-order-history` (one pair's orders and fills on its price, for the chart; takes `pair=`), `/metrics/fills`. Each takes `account=` and `exchange=`, except `/accounts`, which lists them. |
+| Accounts | `/metrics/accounts`, `/metrics/balances`, `/metrics/account-orders` (open orders now, whoever placed them), `/metrics/account-order-history` (one pair's orders and fills on its price, for the chart; takes `pair=`; from an hour up the orders are sampled on a fixed step, about 360 a window), `/metrics/fills`. Each takes `account=` and `exchange=`, except `/accounts`, which lists them. |
 | Bots | `/metrics/uptime`, `/metrics/uptime/timeline`, `/metrics/incidents`, `/metrics/status-changes`, `/metrics/bots`, `/metrics/pnl`, `/metrics/orders?bot=`, `/metrics/ladder?bot=` |
 | Markets | `/metrics/markets`, `/metrics/feeds`, `/metrics/market?exchange=&pair=` (bid, ask, mid, spread, depth, book age) |
 

@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from config import settings
 from deps import get_influxdb_client
 from services.influxdb_client import InfluxDBClient, InfluxDBError, InfluxDBUnavailable, QueryTooLarge, parse_time
+from utils.account_order_samples import account_order_samples
 from utils.account_order_segments import OPEN_STATUSES, account_order_segments
 from utils.order_segments import FILL_EVENTS, build_segments
 
@@ -26,6 +27,10 @@ MAX_MINUTES = 72 * 60
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 # bot_up points further apart than this mean the watcher was not running in between.
 GAP_S = 30
+# From this window length, an account's order history is sampled (about this many steps per window) instead of sent
+# change by change: a busy account changes its orders ~25,000 times an hour.
+SAMPLE_ORDERS_FROM_MINUTES = 60
+ORDER_SAMPLES_PER_WINDOW = 360
 
 
 def _minutes(default: int):
@@ -326,17 +331,40 @@ async def get_account_order_history(account: str = ACCOUNT, exchange: str = ACCO
                                     minutes: int = _minutes(60), end: Optional[datetime] = END,
                                     client: InfluxDBClient = Depends(get_influxdb_client)):
     """
-    Everything the account's orders-vs-price chart needs for one pair: the price (best bid, best ask, mid), one
-    segment per order and price (from when it was seen open until it closed, its price changed or now, with how it
-    ended), and the fills. Orders placed by anyone on the account are included.
+    Everything the account's orders-vs-price chart needs for one pair: the price (best bid, best ask, mid), the
+    orders, and the fills. Orders placed by anyone on the account are included.
+
+    Windows under an hour give `segments`: one per order and price, from when it was seen open until it closed, its
+    price changed or now, with how it ended. From an hour up, `sampled_every_s` is set and `orders` holds each order
+    sampled on that step instead (about 360 steps a window): {"order_id", "side", "points": [[epoch s, price, amount],
+    ...]}, one point per step while it was open. A busy account changes its orders far too often to send each change
+    over hours.
     """
     pair = _name(pair, "pair")
     where = f"{_account_filter(account, exchange)} AND pair = '{pair}'"
     window, start, stop = _window(minutes, end)
     # An order open before the window has a row from at most 30 minutes before it (its refresh row).
-    lookback = _window(min(minutes + 35, MAX_MINUTES), end)[0]
-    rows = await _query(client, "SELECT time, order_id, client_order_id, side, price, amount, filled, status "
-                                f"FROM account_order WHERE {where} AND {lookback} ORDER BY time")
+    lookback_minutes = min(minutes + 35, MAX_MINUTES)
+    every = _order_step_seconds(minutes)
+    segments: List[Dict] = []
+    orders: List[Dict] = []
+    if every is None:
+        rows = await _query(client, "SELECT time, order_id, client_order_id, side, price, amount, filled, status "
+                                    f"FROM account_order WHERE {where} AND {_window(lookback_minutes, end)[0]} "
+                                    "ORDER BY time")
+        segments = account_order_segments([{**row, "time": _epoch(row["time"])} for row in rows], start, stop)
+        for segment in segments:
+            segment["start"], segment["end"] = _iso_epoch(segment["start"]), _iso_epoch(segment["end"])
+    else:
+        last = ", ".join(f"last_value({field} ORDER BY time) AS {field}" for field in ("price", "amount", "status"))
+        # At the longest window there is no room for a lookback, and InfluxDB rejects an empty time span.
+        before = (await _query(client, f"SELECT order_id, side, {last} FROM account_order WHERE {where} AND "
+                                       f"{_span(lookback_minutes, minutes, end)} GROUP BY order_id, side")
+                  if lookback_minutes > minutes else [])
+        steps = await _query(client, f"SELECT date_bin(INTERVAL '{every} seconds', time) AS step, order_id, side, "
+                                     f"{last} FROM account_order WHERE {where} AND {window} GROUP BY 1, 2, 3 ORDER BY 1")
+        orders = account_order_samples(before, [{**row, "step": _epoch(row["step"])} for row in steps], start, stop,
+                                       every)
     bucket = _price_bucket_seconds(minutes)
     market = f"FROM market WHERE exchange = '{_name(exchange, 'exchange')}' AND pair = '{pair}' AND {window}"
     if bucket is None:
@@ -347,11 +375,8 @@ async def get_account_order_history(account: str = ACCOUNT, exchange: str = ACCO
                                      f"{market} GROUP BY 1 ORDER BY 1")
     fills = await _query(client, "SELECT time, trade_id, order_id, side, price, amount, fee "
                                  f"FROM account_fill WHERE {where} AND {window} ORDER BY time")
-    segments = account_order_segments([{**row, "time": _epoch(row["time"])} for row in rows], start, stop)
-    for segment in segments:
-        segment["start"], segment["end"] = _iso_epoch(segment["start"]), _iso_epoch(segment["end"])
     return {"account": account, "exchange": exchange, "pair": pair, "price": price, "segments": segments,
-            "fills": fills}
+            "orders": orders, "sampled_every_s": every, "until": _iso_epoch(stop), "fills": fills}
 
 
 @router.get("/fills")
@@ -489,6 +514,24 @@ def _window(minutes: int, end: Optional[datetime]) -> Tuple[str, float, float]:
 def _pnl_bucket(minutes: int) -> str:
     return ("10 seconds" if minutes <= 60 else "1 minute" if minutes <= 360
             else "5 minutes" if minutes <= 1440 else "15 minutes")
+
+
+def _span(older_minutes: int, newer_minutes: int, end: Optional[datetime]) -> str:
+    """The SQL time filter from `older_minutes` up to `newer_minutes` before the window's end."""
+    if end is None:
+        return (f"time > now() - INTERVAL '{older_minutes} minutes' AND "
+                f"time <= now() - INTERVAL '{newer_minutes} minutes'")
+    stamp = _utc(end).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (f"time > to_timestamp('{stamp}') - INTERVAL '{older_minutes} minutes' AND "
+            f"time <= to_timestamp('{stamp}') - INTERVAL '{newer_minutes} minutes'")
+
+
+def _order_step_seconds(minutes: int) -> Optional[int]:
+    """None: every order change (windows under an hour). Otherwise the sampling step: 10 s for an hour, 1 minute for
+    6 hours, 4 minutes for 24 hours, 12 minutes for 3 days."""
+    if minutes < SAMPLE_ORDERS_FROM_MINUTES:
+        return None
+    return max(5, round(minutes * 60 / ORDER_SAMPLES_PER_WINDOW))
 
 
 def _price_bucket_seconds(minutes: int) -> Optional[int]:
