@@ -110,9 +110,10 @@ Full API documentation at http://localhost:8000/docs
 
 ## Bot Monitoring (InfluxDB)
 
-Optional, and off by default. Bots write their heartbeats, prices, orders and PnL to InfluxDB 3 Core. The API
-watches the heartbeats and serves the `/metrics` endpoints: uptime, incidents (hang or crash), PnL, orders vs price,
-and market feeds.
+Optional, and off by default. Bots write their heartbeats, prices, orders and PnL to InfluxDB 3 Core, and account
+monitors write an exchange account's balances, orders, fills and order books. The API watches the heartbeats and
+serves the `/metrics` endpoints: uptime, incidents (hang or crash), PnL, orders vs price, account monitoring and market
+data. More in `INFLUXDB_MONITORING.md`.
 
 **Turn it on**
 
@@ -170,14 +171,15 @@ database on startup, with data kept for 14 days.
 | `GET /metrics/account-orders?account=&exchange=` | One account's open orders now, whoever placed them; how its monitor reads the account (`mode`: stream or rest) and how old its last REST check is |
 | `GET /metrics/account-order-history?account=&exchange=&pair=` | One account's orders on one pair over the window, for the orders-vs-price chart: price, orders and fills. Under an hour, one segment per order and price (with how it ended); from an hour up, each order sampled on a fixed step (`sampled_every_s`: 10 s for an hour, 1 min for 6 hours, 4 min for 24 hours, 12 min for 3 days), since a busy account changes its orders too often to send every change |
 | `GET /metrics/fills?account=&exchange=` | One account's fills in the window, newest first. Takes `pair=` too |
-| `GET /metrics/markets`, `/metrics/feeds`, `/metrics/market` | Order book samples from account monitors and the market recorder: bid, ask, mid, spread, depth, book age |
+| `GET /metrics/markets`, `/metrics/feeds`, `/metrics/market` | Order book samples from account monitors: bid, ask, mid, spread, depth, book age |
 
 Windows are given in minutes, up to 72 hours, the most InfluxDB 3 Core reads in one query.
 
 **Account monitor.** The account endpoints read what hummingbot's `account_monitor` script writes: a bot that never
 trades, run with one exchange account's keys and the same INFLUXDB_* settings as other bots. It sees the whole
-account, whatever places the orders. Its config names the account, the exchange, the pairs to watch, and how often to
-read (`update_interval`, default 5 s).
+account, whatever places the orders. Its config names the account, the exchange and the pairs to watch. Where the
+connector passes on the account's private stream (CoinDCX), it writes every change as it arrives and checks over REST
+every `rest_check_interval` (default 60 s); elsewhere it reads over REST every `update_interval` (default 5 s).
 
 **Tables** (what bots and the API write; `bot` is the bot's instance name)
 
@@ -191,10 +193,9 @@ read (`update_interval`, default 5 s).
 | `grid_level` | Bot, every 5 s (grid strategies) | `bot`, `controller`, `side`, `level` | `price`, `amount`, `state`, `order_id` |
 | `open_order` | Bot, every 5 s, one row per open order | `bot`, `exchange`, `pair`, `side` | `order_id`, `price`, `amount`, `filled`, `level`, `age_s` |
 | `order_event` | Bot, on each order event | `bot`, `exchange`, `pair`, `side`, `event` (`created`, `partially_filled`, `filled`, `cancelled`, `failed`, `expired`) | `order_id`, `price`, `amount`, `level`, `realized_pnl` |
-| `market` | Market recorder (every second), and account monitors (`source=account_monitor`: when the book changes, at least every 10 s) | `exchange`, `pair`, `source` | `best_bid`, `best_ask`, `mid_price`, `spread_pct`, `bid_depth_quote_1_0`, `ask_depth_quote_1_0` (also `0_5`, `2_0` from the recorder), `book_age_s` |
+| `market` | Account monitors (`source=account_monitor`), when the book changes and at least every 10 s | `exchange`, `pair`, `source` | `best_bid`, `best_ask`, `mid_price`, `spread_pct`, `bid_depth_quote_1_0`, `ask_depth_quote_1_0`, `book_age_s` |
 | `account_balance` | Account monitor, on every balance message from the account stream, and per asset at each REST read | `account`, `exchange`, `asset` | `total`, `available` |
 | `account_order` | Account monitor, each time an order of a watched pair changes (seen open, filled in part, repriced, closed), and every 30 minutes while it stays open | `account`, `exchange`, `pair`, `side` | `order_id`, `client_order_id`, `status`, `price`, `amount`, `filled`, `avg_price`, `created_ms`, `source` (`stream`, `rest`, `refresh`) |
-| `account_open_order` | Account monitors before 29 Nov 2026, every read: every open order at the read's time (still read for older data) | `account`, `exchange`, `pair`, `side` | `order_id`, `client_order_id`, `price`, `amount`, `filled`, `status`, `created_ms` |
 | `account_fill` | Account monitor, each new trade (from the stream or the trade history), at the trade's time | `account`, `exchange`, `pair`, `side`, `trade_id` | `order_id`, `price`, `amount`, `quote_amount`, `fee` |
 | `account_update` | Account monitor, every REST read (every 60 s with an account stream, every 5 s without) | `account`, `exchange` | `balances_ok`, `orders_ok`, `fills_ok`, `assets`, `open_orders`, `new_fills`, `error`, `mode`, `stream_messages`, `stream_gaps` |
 | `bot_up` | API health watcher, every check | `bot`, `level` | `up` (1 or 0) |

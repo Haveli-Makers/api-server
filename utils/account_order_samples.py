@@ -1,11 +1,10 @@
 """
 Samples an account's orders on a fixed time step, for long windows of the account's orders-vs-price chart.
 
-A busy account changes its orders far too often to send every change over hours: the CoinDCX market maker we watch
-re-prices about a dozen orders every few seconds and re-places them often, about 25,000 order rows an hour. So over a
-long window each order appears once per time step while it is open, at its last price in that step. InfluxDB does the
-per-step part (date_bin with last_value per order); this carries each open order from one step to the next, because an
-order that didn't change during a step has no row in it.
+A busy account changes its orders far too often to send every change over hours (a market maker can write about 25,000
+order rows an hour). So over a long window each order appears once per time step while it is open, at its last price in
+that step. InfluxDB does the per-step part (date_bin with last_value per order); this carries each open order from one
+step to the next, because an order that didn't change during a step has no row in it.
 """
 from collections import defaultdict
 from typing import Dict, List

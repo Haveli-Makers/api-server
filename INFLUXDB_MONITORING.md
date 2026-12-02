@@ -39,16 +39,17 @@ All of this is off unless `INFLUXDB_ENABLED=true`.
    ```
    It starts InfluxDB and prints three lines: `INFLUXDB_ENABLED=true`, `INFLUXDB_TOKEN=apiv3_...` and
    `COMPOSE_PROFILES=monitoring`.
-2. Add those lines to `.env` and restart the API. The log says
-   `Bot monitoring on: InfluxDB http://localhost:8181, database hbot`.
+2. Add those lines to `.env` and restart the API. The log says `Bot monitoring on: InfluxDB <url>, database hbot`,
+   with `http://influxdb:8181` in Docker or `http://localhost:8181` outside it.
 3. Check it:
    ```bash
    curl -u admin:admin http://localhost:8000/metrics/health
    ```
    It should answer with `enabled: true` and `influxdb_reachable: true`.
 
-`make stop` stops everything, InfluxDB included. The data lives in the volume `api-server_influxdb-data`. Removing it
-deletes the data and the token, and the next start makes a new token.
+`make stop` stops everything, InfluxDB included. The data lives in the compose volume `influxdb-data` (Docker names it
+after the folder, e.g. `api-server_influxdb-data`). Removing it deletes the data and the token, and the next start
+makes a new token.
 
 To run the API outside Docker, export the same variables instead of using `.env`:
 
@@ -61,7 +62,7 @@ export INFLUXDB_ENABLED=true INFLUXDB_TOKEN=$(docker exec hummingbot-influxdb sh
 | Variable | Default | What it does |
 |---|---|---|
 | `INFLUXDB_ENABLED` | `false` | Turns monitoring on |
-| `INFLUXDB_URL` | `http://localhost:8181` | InfluxDB as this API reaches it |
+| `INFLUXDB_URL` | `http://localhost:8181` | InfluxDB as this API reaches it (Docker Compose sets `http://influxdb:8181`) |
 | `INFLUXDB_BOT_URL` | `http://localhost:8181` | InfluxDB as deployed bots reach it (they use host networking) |
 | `INFLUXDB_TOKEN` | – | The admin token, printed by `make monitoring` |
 | `INFLUXDB_DATABASE` | `hbot` | Database name |
@@ -114,7 +115,10 @@ up here.
 - `services/influxdb_client.py`: queries and writes; creates the database.
 - `services/bot_health_watcher.py`: hung, down and stopped detection.
 - `routers/metrics.py`: the `/metrics` endpoints.
-- `utils/line_protocol.py`, `utils/order_segments.py`: writing rows, and turning order events into lines on the chart.
+- `utils/line_protocol.py`, `utils/order_segments.py`: writing rows, and turning a bot's order events into lines on
+  the chart.
+- `utils/account_order_segments.py`, `utils/account_order_samples.py`: an account's order rows as lines on the chart,
+  exact under an hour and sampled from an hour up.
 - `config.py` (`InfluxDBSettings`), `main.py` (startup), `services/docker_service.py` (bot settings),
   `docker-compose.yml` and `Makefile` (`monitoring`, `stop`).
 

@@ -261,7 +261,9 @@ async def lifespan(app: FastAPI):
             process_timeout=settings.influxdb.process_timeout,
             strategy_timeout=settings.influxdb.strategy_timeout
         )
-        logging.info(f"Bot monitoring on: InfluxDB {settings.influxdb.url}, database {settings.influxdb.database}")
+        # A named logger set to INFO above: the root logger stays at WARNING, so logging.info() would print nothing.
+        logging.getLogger('services.influxdb_client').info(
+            f"Bot monitoring on: InfluxDB {settings.influxdb.url}, database {settings.influxdb.database}")
 
     # Initialize database
     await db_manager.ensure_initialized()

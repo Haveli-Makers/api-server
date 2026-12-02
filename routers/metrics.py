@@ -1,8 +1,8 @@
 """
 Bot monitoring: reads back what bots write to InfluxDB (heartbeats, prices, orders, PnL), what account monitors write
-(balances, open orders, fills and order book samples of one exchange account), what the market recorder writes (order
-book samples), and what the bot health watcher writes (bot_up, bot_status_change). Every endpoint except
-/metrics/health needs INFLUXDB_ENABLED=true; see "Bot monitoring" in the README for the tables.
+(balances, open orders, fills and order book samples of one exchange account), and what the bot health watcher writes
+(bot_up, bot_status_change). Every endpoint except /metrics/health needs INFLUXDB_ENABLED=true; see "Bot monitoring"
+in the README for the tables.
 
 Windows are given in minutes, from 5 up to 4320 (72 hours: InfluxDB 3 Core reads at most about 72 hours of a table
 in one query), and end at `end` (UTC) or now.
@@ -242,8 +242,6 @@ async def get_ladder(bot: str, exchange: Optional[str] = EXCHANGE, pair: Optiona
 
 ACCOUNT = Query(description="The account's name, as its account monitor writes it")
 ACCOUNT_EXCHANGE = Query(description="The exchange of that account")
-# InfluxDB answers times like 2026-11-26T07:00:00.123456789; only that shape goes back into SQL.
-STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z?$")
 
 
 @router.get("/accounts")
@@ -290,38 +288,29 @@ async def get_account_orders(account: str = ACCOUNT, exchange: str = ACCOUNT_EXC
     """
     The account's open orders now, whoever placed them (any bot, or a person), highest price first.
     `mode` is how its account monitor reads the account: "stream" (every change as it happens, checked over REST every
-    minute) or "rest" (a read every few seconds). checked_age_s (also snapshot_age_s) is how old its latest REST read
-    of the open orders is, and `error` the latest read's error.
+    minute) or "rest" (a read every few seconds). checked_age_s is how old its latest REST read of the open orders is,
+    and `error` the latest read's error.
     """
     where = _account_filter(account, exchange)
     latest = await _query(client, f"SELECT * FROM account_update WHERE {where} "
                                   "AND time > now() - INTERVAL '1 day' ORDER BY time DESC LIMIT 1")
-    read = await _query(client, f"SELECT time, open_orders FROM account_update WHERE {where} AND orders_ok = true "
+    read = await _query(client, f"SELECT time FROM account_update WHERE {where} AND orders_ok = true "
                                 "AND time > now() - INTERVAL '1 day' ORDER BY time DESC LIMIT 1")
-    mode = latest[0].get("mode") if latest else None
-    answer = {"account": account, "exchange": exchange, "orders": [], "mode": mode, "checked_age_s": None,
-              "snapshot_age_s": None, "error": (latest[0].get("error") or None) if latest else None}
+    answer = {"account": account, "exchange": exchange, "orders": [],
+              "mode": latest[0].get("mode") if latest else None, "checked_age_s": None,
+              "error": (latest[0].get("error") or None) if latest else None}
     if not read:
         return answer
-    stamp = str(read[0]["time"])
-    answer["checked_age_s"] = answer["snapshot_age_s"] = time.time() - _epoch(stamp)
-    if mode:
-        # Monitors since 29 Nov 2026 write a row per order change, and every open order at least every 30 minutes.
-        statuses = ", ".join(f"'{status}'" for status in sorted(OPEN_STATUSES))
-        orders = await _query(
-            client,
-            "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY order_id ORDER BY time DESC) AS newest "
-            f"FROM account_order WHERE {where} AND time > now() - INTERVAL '2 hours') "
-            f"WHERE newest = 1 AND status IN ({statuses})")
-        orders = [{key: value for key, value in order.items() if key != "newest"} for order in orders]
-    elif read[0].get("open_orders") and STAMP.match(stamp):
-        # Older monitors wrote a snapshot per read: the read's rows share its time, plus one nanosecond per row.
-        at = f"to_timestamp('{stamp.rstrip('Z')}Z')"
-        orders = await _query(client, f"SELECT * FROM account_open_order WHERE {where} AND time >= {at} "
-                                      f"AND time < {at} + INTERVAL '1 millisecond'")
-    else:
-        orders = []
-    answer["orders"] = sorted(orders, key=lambda order: -(order.get("price") or 0))
+    answer["checked_age_s"] = time.time() - _epoch(str(read[0]["time"]))
+    # The monitor writes a row per order change, and every open order at least every 30 minutes.
+    statuses = ", ".join(f"'{status}'" for status in sorted(OPEN_STATUSES))
+    orders = await _query(
+        client,
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY order_id ORDER BY time DESC) AS newest "
+        f"FROM account_order WHERE {where} AND time > now() - INTERVAL '2 hours') "
+        f"WHERE newest = 1 AND status IN ({statuses})")
+    answer["orders"] = sorted(({key: value for key, value in order.items() if key != "newest"} for order in orders),
+                              key=lambda order: -(order.get("price") or 0))
     return answer
 
 
@@ -395,7 +384,7 @@ async def get_fills(account: str = ACCOUNT, exchange: str = ACCOUNT_EXCHANGE, mi
 
 @router.get("/markets")
 async def get_markets(client: InfluxDBClient = Depends(get_influxdb_client)):
-    """Markets the market recorder sampled in the last day."""
+    """Markets with order book samples in the last day."""
     return await _query(client, "SELECT DISTINCT exchange, pair FROM market WHERE time > now() - INTERVAL '1 day' "
                                 "ORDER BY exchange, pair")
 
