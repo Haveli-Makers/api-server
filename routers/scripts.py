@@ -1,9 +1,13 @@
 import importlib
 import inspect
 import json
-import yaml
+import logging
+import uuid
+from collections.abc import Iterable
+from enum import Enum
 from typing import Any, Dict, List, Optional, Type
 
+import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ValidationError
 from starlette import status
@@ -31,6 +35,8 @@ from hummingbot.strategy.script_strategy_base import ScriptStrategyBase
 
 
 router = APIRouter(tags=["Scripts"], prefix="/scripts")
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_script_name(script_name: str) -> str:
@@ -97,6 +103,44 @@ def _serialize_field_prompt(prompt: Any) -> Optional[str]:
     return str(prompt)
 
 
+def _coerce_condition_value(value: Any) -> Any:
+    """
+    Make a visible_when comparison value match what the dashboard compares against.
+    """
+    if isinstance(value, Enum):
+        return value.value
+    return value
+
+
+def _normalize_visible_when(
+    config_class: Type[BaseClientModel], field_name: str, visible_when: Any
+) -> Optional[Dict[str, List[Any]]]:
+    """
+    Normalize a field's visible_when condition into {other_field: [values]}.
+    """
+    if not isinstance(visible_when, dict):
+        logger.warning(
+            "Ignoring unsupported visible_when on %s.%s: expected a dict, got %s",
+            config_class.__name__, field_name, type(visible_when).__name__,
+        )
+        return None
+
+    normalized: Dict[str, List[Any]] = {}
+    for other_field, values in visible_when.items():
+        if other_field not in config_class.model_fields:
+            logger.warning(
+                "visible_when on %s.%s references unknown field '%s'; skipping condition",
+                config_class.__name__, field_name, other_field,
+            )
+            continue
+        if isinstance(values, (str, bytes)) or not isinstance(values, Iterable):
+            value_list = [values]
+        else:
+            value_list = list(values)
+        normalized[other_field] = [_coerce_condition_value(v) for v in value_list]
+    return normalized or None
+
+
 def _build_config_template(config_class: Type[BaseClientModel]) -> Dict[str, Dict[str, Any]]:
     template = {}
     required_fields = set()
@@ -127,6 +171,12 @@ def _build_config_template(config_class: Type[BaseClientModel]) -> Dict[str, Dic
         if show_on_dashboard is not None:
             field_info["show_on_dashboard"] = show_on_dashboard
             
+        visible_when = extra.get("visible_when")
+        if visible_when is not None:
+            normalized = _normalize_visible_when(config_class, field_name, visible_when)
+            if normalized:
+                field_info["visible_when"] = normalized
+
         input_type = extra.get("input_type")
         options = extra.get("options")
         if input_type in ("select", "multiselect") and isinstance(options, (list, tuple)):
@@ -259,6 +309,7 @@ async def set_script_schedule_enabled(
         400: {"description": "Invalid script run request or script initialization failure"},
         404: {"description": "Script, config class, or runnable class not found"},
         422: {"description": "Invalid script configuration"},
+        500: {"description": "Script execution failed (see server logs; a run_id is returned)"},
     },
 )
 async def run_script(
@@ -303,8 +354,27 @@ async def run_script(
         )
 
     normalized_script_name = _normalize_script_name(request.script_name)
-    script = _instantiate_strategy(strategy_class, config)
-    result = await _run_script_once(script)
+    try:
+        script = _instantiate_strategy(strategy_class, config)
+    except (ValueError, KeyError) as exc:
+        logger.warning("Script %s initialisation failed: %s", normalized_script_name, exc)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Script '{normalized_script_name}' could not be initialised: {exc}",
+        ) from exc
+
+    run_id = uuid.uuid4().hex
+    try:
+        result = await _run_script_once(script)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Script %s failed (run_id=%s)", normalized_script_name, run_id)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Script '{normalized_script_name}' failed (run_id={run_id}). "
+                   f"See server logs for details.",
+        ) from exc
 
     return {
         "status": "success",
