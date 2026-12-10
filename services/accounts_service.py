@@ -4,12 +4,14 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from fastapi import HTTPException
 from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, TradeType, PositionAction, PositionMode
+from hummingbot.core.rate_oracle.rate_oracle import RATE_ORACLE_SOURCES
+from hummingbot.core.rate_oracle.utils import find_rate
 
 from config import settings
 from database import AsyncDatabaseManager, AccountRepository, OrderRepository, TradeRepository, FundingRepository
@@ -460,6 +462,8 @@ class AccountsService:
     }
     potential_wrapped_tokens = ["ETH", "SOL", "BNB", "POL", "AVAX", "FTM", "ONE", "GLMR", "MOVR"]
     
+    source_prices_ttl = 60
+
     # Cache for storing last successful prices by trading pair
     _last_known_prices = {}
 
@@ -508,6 +512,11 @@ class AccountsService:
 
         # Trading interfaces per account (for executor use)
         self._trading_interfaces: Dict[str, AccountTradingInterface] = {}
+
+        # Rate sources and their prices per base connector, shared by all accounts
+        self._rate_sources: Dict[str, Optional[Any]] = {}
+        self._source_prices_cache: Dict[str, Tuple[float, Dict[str, Decimal]]] = {}
+        self._source_prices_locks: Dict[str, asyncio.Lock] = {}
 
     def get_trading_interface(self, account_name: str) -> AccountTradingInterface:
         """
@@ -791,35 +800,224 @@ class AccountsService:
                 self.accounts_state[account_name][connector_name] = result
 
     async def _get_connector_tokens_info(self, connector, connector_name: str) -> List[Dict]:
-        """Get token info from a connector instance using cached prices when available."""
+        """Get token info for a connector, with every price in the default quote (USDT)."""
         balances = [{"token": key, "units": value} for key, value in connector.get_all_balances().items() if
                     value != Decimal("0") and key not in settings.banned_tokens]
-        unique_tokens = [balance["token"] for balance in balances]
-        trading_pairs = [self.get_default_market(token, connector_name) for token in unique_tokens if "USD" not in token]
-        
-        # Get fresh prices for all trading pairs
-        all_prices = {}
-        if trading_pairs:
-            all_prices = await self._safe_get_last_traded_prices(connector, trading_pairs)
-        
+
+        tokens_to_price = [balance["token"] for balance in balances if "USD" not in balance["token"]]
+        prices = await self._get_token_prices(tokens_to_price, connector, connector_name) if tokens_to_price else {}
+
         tokens_info = []
         for balance in balances:
             token = balance["token"]
-            if "USD" in token:
-                price = Decimal("1")
-            else:
-                market = self.get_default_market(balance["token"], connector_name)
-                price = Decimal(str(all_prices.get(market, 0)))
-                
+            price = Decimal("1") if "USD" in token else prices.get(token, Decimal("0"))
             tokens_info.append({
-                "token": balance["token"],
+                "token": token,
                 "units": float(balance["units"]),
                 "price": float(price),
                 "value": float(price * balance["units"]),
-                "available_units": float(connector.get_available_balance(balance["token"]))
+                "available_units": float(connector.get_available_balance(token))
             })
         return tokens_info
-    
+
+    async def _get_token_prices(self, tokens: List[str], connector, connector_name: str) -> Dict[str, Decimal]:
+        """Price tokens in the default quote: from the exchange's own prices first, then from the global rate
+        oracle, then from the connector's last traded prices. Tokens that can't be priced are left out."""
+        prices: Dict[str, Decimal] = {}
+        priced_by: Dict[str, int] = {}
+
+        def add_prices(tier: str, tier_prices: Dict[str, Decimal]):
+            found = {token: price for token, price in tier_prices.items() if price > 0}
+            prices.update(found)
+            priced_by[tier] = len(found)
+
+        source_prices = await self._get_source_prices(connector_name.split("__")[0], connector)
+        add_prices("exchange", {token: self._price_in_default_quote(token, source_prices) for token in tokens})
+
+        unpriced = [token for token in tokens if token not in prices]
+        if unpriced:
+            oracle_prices = await self._get_global_oracle_prices()
+            oracle_quote = self._get_global_oracle_quote()
+            add_prices("oracle", {
+                token: self._price_in_default_quote(token, oracle_prices, via_quote=oracle_quote) for token in unpriced
+            })
+
+            unpriced = [token for token in unpriced if token not in prices]
+            if unpriced:
+                markets = {token: self.get_default_market(token, connector_name) for token in unpriced}
+                last_prices = await self._safe_get_last_traded_prices(connector, list(markets.values()))
+                add_prices("connector", {
+                    token: self._to_decimal(last_prices.get(market)) * self._quote_to_default_rate(
+                        market.split("-")[-1], [source_prices, oracle_prices])
+                    for token, market in markets.items()
+                })
+
+        unpriced = [token for token in unpriced if token not in prices]
+        logger.info(f"Priced {connector_name}: pairs={len(source_prices)}, by_tier={priced_by}"
+                    + (f", unpriced={unpriced}" if unpriced else ""))
+        return prices
+
+    async def _get_global_oracle_prices(self) -> Dict[str, Decimal]:
+        """Fetch all pairs' prices from the global rate oracle, with timeout and error handling."""
+        oracle = getattr(self._market_data_service, "rate_oracle", None)
+        if oracle is None:
+            return {}
+        try:
+            prices = oracle.prices
+            if prices:
+                return prices
+            return await asyncio.wait_for(
+                oracle.source.get_prices(quote_token=oracle.quote_token), timeout=10
+            ) or {}
+        except Exception as e:
+            logger.error(f"Error fetching prices from global rate oracle: {e}")
+            return {}
+
+    def _get_global_oracle_quote(self) -> str:
+        """The quote the global rate oracle is configured with, which may differ from the default quote."""
+        oracle = getattr(self._market_data_service, "rate_oracle", None)
+        return getattr(oracle, "quote_token", None) or self.default_quote
+
+    @staticmethod
+    def _to_decimal(value) -> Decimal:
+        """Convert a price to Decimal; 0 when it's missing or not a finite number."""
+        try:
+            number = Decimal(str(value))
+            return number if number.is_finite() else Decimal("0")
+        except ArithmeticError:
+            return Decimal("0")
+
+    def _find_rate(self, prices: Dict[str, Decimal], base: str, quote: str) -> Decimal:
+        """Rate between two tokens, routed indirectly (e.g. through INR) when there's no direct pair; 0 if unknown."""
+        if not prices:
+            return Decimal("0")
+        try:
+            return self._to_decimal(find_rate(prices, f"{base}-{quote}"))
+        except Exception as e:
+            logger.debug(f"find_rate failed for {base}-{quote}: {e}")
+            return Decimal("0")
+
+    def _quote_to_default_rate(self, quote: str, price_maps: List[Dict[str, Decimal]]) -> Decimal:
+        """Rate from a quote token to the default quote; 0 if unknown. Dollar quotes without a rate count as 1."""
+        if quote == self.default_quote:
+            return Decimal("1")
+        for prices in price_maps:
+            rate = self._find_rate(prices, quote, self.default_quote)
+            if rate > 0:
+                return rate
+        return Decimal("1") if "USD" in quote and "USD" in self.default_quote else Decimal("0")
+
+    def _price_in_default_quote(self, token: str, prices: Dict[str, Decimal], via_quote: Optional[str] = None) -> Decimal:
+        """Price a token in the default quote, or in via_quote converted to the default quote; 0 if unknown."""
+        price = self._find_rate(prices, token, self.default_quote)
+        if price <= 0 and via_quote and via_quote != self.default_quote:
+            price = self._find_rate(prices, token, via_quote) * self._quote_to_default_rate(via_quote, [prices])
+        return price
+
+    def _get_rate_source(self, base_connector_name: str):
+        """Get (and cache) the rate source matching a base connector name, or None if there's
+        no matching source or it can't be built."""
+        if base_connector_name not in self._rate_sources:
+            source_cls = RATE_ORACLE_SOURCES.get(base_connector_name)
+            if source_cls is None:
+                self._rate_sources[base_connector_name] = None
+            else:
+                try:
+                    self._rate_sources[base_connector_name] = source_cls()
+                except Exception as e:
+                    logger.warning(f"Could not build rate source for {base_connector_name}: {e}")
+                    self._rate_sources[base_connector_name] = None
+        return self._rate_sources[base_connector_name]
+
+    async def _get_source_prices(self, base_connector_name: str, connector, timeout: float = 10) -> Dict[str, Decimal]:
+        """All pairs' prices on the exchange, cached per base connector as they are the same for every account.
+        Returns {} when nothing can price the exchange, so callers fall back to other prices.
+        """
+        if base_connector_name not in RATE_ORACLE_SOURCES:
+            return {}
+
+        # Accounts are updated concurrently: the first one fetches, the others wait for its result
+        async with self._source_prices_locks.setdefault(base_connector_name, asyncio.Lock()):
+            public_key, account_key = base_connector_name, f"{base_connector_name} (authenticated)"
+            for key in (public_key, account_key):
+                prices = self._get_cached_source_prices(key)
+                if prices:
+                    return prices
+
+            if self._get_cached_source_prices(public_key) is None:
+                prices = {}
+                source = self._get_rate_source(base_connector_name)
+                if source is not None:
+                    prices = await self._fetch_prices(source.get_prices(quote_token=None), public_key, timeout)
+                self._source_prices_cache[public_key] = (time.monotonic(), prices)
+                if prices:
+                    return prices
+
+            if not callable(getattr(connector, "get_all_pairs_prices", None)):
+                return {}
+            prices = await self._fetch_prices(self._get_connector_all_prices(connector), account_key, timeout)
+            if prices:  
+                self._source_prices_cache[account_key] = (time.monotonic(), prices)
+            return prices
+
+    def _get_cached_source_prices(self, key: str) -> Optional[Dict[str, Decimal]]:
+        """Cached source prices, or None when there are none or they expired."""
+        fetched_at, prices = self._source_prices_cache.get(key, (None, None))
+        if fetched_at is None or time.monotonic() - fetched_at > self.source_prices_ttl:
+            return None
+        return prices
+
+    async def _fetch_prices(self, prices_coro, label: str, timeout: float) -> Dict[str, Decimal]:
+        """Await an all-pairs price fetch with timeout/error handling; returns {} on failure."""
+        try:
+            return await asyncio.wait_for(prices_coro, timeout=timeout) or {}
+        except asyncio.TimeoutError:
+            logger.error(f"Timeout fetching {label} prices")
+        except Exception as e:
+            logger.error(f"Error fetching {label} prices: {e}")
+        return {}
+
+    async def _get_connector_all_prices(self, connector) -> Dict[str, Decimal]:
+        """All pairs' prices read through an account's own connector: mid price, or last price without bid and ask."""
+        prices = {}
+        for symbol, ticker in self._iter_tickers(await connector.get_all_pairs_prices()):
+            bid, ask, last = (
+                self._to_decimal(next((ticker[name] for name in names if ticker.get(name)), None))
+                for names in self._ticker_price_fields
+            )
+            price = (bid + ask) / 2 if 0 < bid <= ask else last
+            if price <= 0:
+                continue
+            try:
+                trading_pair = await connector.trading_pair_associated_to_exchange_symbol(symbol=symbol)
+            except KeyError:
+                trading_pair = symbol.replace("/", "-").replace("_", "-").upper()
+            if trading_pair.count("-") == 1:
+                prices[trading_pair] = price
+        return prices
+
+    _ticker_price_fields = (
+        ("bidPrice", "bid_price", "bid"),
+        ("askPrice", "ask_price", "ask"),
+        ("lastPrice", "last_price", "last"),
+    )
+
+    @classmethod
+    def _iter_tickers(cls, payload, symbol: str = "") -> Iterator[Tuple[str, Dict]]:
+        """Yield (exchange symbol, ticker) from an all-pairs price response, whether that is a list of tickers or
+        tickers keyed by symbol, possibly nested (e.g. under "data")."""
+        if isinstance(payload, list):
+            for item in payload:
+                yield from cls._iter_tickers(item)
+        elif isinstance(payload, dict):
+            if any(name in payload for names in cls._ticker_price_fields for name in names):
+                symbol = next((payload[name] for name in ("symbol", "s", "pair", "market") if payload.get(name)), symbol)
+                if symbol:
+                    yield str(symbol), payload
+            else:
+                for key, value in payload.items():
+                    yield from cls._iter_tickers(value, symbol=key)
+
     async def _safe_get_last_traded_prices(self, connector, trading_pairs, timeout=10):
         """Safely get last traded prices with timeout and error handling. Preserves previous prices on failure."""
         try:
