@@ -3,6 +3,7 @@ import dataclasses
 import importlib
 import inspect
 import json
+import logging
 import os
 import re
 import shlex
@@ -25,7 +26,39 @@ from utils.hummingbot_scripts import get_hummingbot_script_path
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 RUN_TIMEOUT_SECONDS = int(os.environ.get("SCRIPT_RUN_TIMEOUT_SECONDS", "240"))
 
+logger = logging.getLogger(__name__)
+
 _io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="script-runner-io")
+
+
+def _known_override_keys(config_class) -> set:
+    """
+    The keys an override may legitimately target on a config model: each field's name and
+    its alias (if any), so an override keyed by alias isn't silently discarded.
+    """
+    keys = set()
+    for name, field in getattr(config_class, "model_fields", {}).items():
+        keys.add(name)
+        alias = getattr(field, "alias", None)
+        if alias:
+            keys.add(alias)
+    return keys
+
+
+def _filter_overrides(config_class, overrides: Dict, script_name: str) -> Dict:
+    """
+    Filter a dict of config overrides to only those keys the script's config model actually defines, 
+    so a scheduler-injected override (e.g. db_target) isn't passed to a script whose argparse doesn't 
+    define it, which would make it exit with "unrecognized arguments". Unknown keys are logged and dropped.
+    """
+    if not overrides:
+        return {}
+    known = _known_override_keys(config_class)
+    applicable = {k: v for k, v in overrides.items() if k in known}
+    dropped = [k for k in overrides if k not in known]
+    if dropped:
+        logger.warning("Ignoring unknown config override(s) for script '%s': %s", script_name, dropped)
+    return applicable
 
 
 async def _run_io(func, *args):
@@ -129,6 +162,45 @@ class LocalProcessScriptBackend:
                 return os.path.relpath(candidate, self.bots_path)
         return config_name
 
+    @staticmethod
+    def _try_get_config_class(strategy_name: str):
+        """
+        Best-effort load of a script's config model so overrides can be filtered to flags
+        the script's argparse actually accepts. Returns None if the module/config class
+        can't be imported (the subprocess may still run it from source).
+        """
+        normalized = strategy_name.removesuffix(".py").replace("-", "_")
+        for module_name in (f"hummingbot.scripts.{normalized}", f"bots.scripts.{normalized}"):
+            try:
+                module = importlib.import_module(module_name)
+            except ImportError:
+                continue
+            for _, cls in inspect.getmembers(module, inspect.isclass):
+                if (cls.__module__ == module.__name__ and issubclass(cls, BaseClientModel)
+                        and cls is not BaseClientModel):
+                    return cls
+        return None
+
+    def _override_flags(self, strategy_name: str, config_overrides: Optional[Dict]) -> List[tuple]:
+        """
+        Turn config overrides into (flag, value) pairs, keeping only fields the script
+        accepts so a scheduler-injected override (e.g. db_target) isn't passed to a script
+        whose argparse doesn't define it, which would make it exit with
+        "unrecognized arguments".
+        """
+        if not config_overrides:
+            return []
+        config_class = self._try_get_config_class(strategy_name)
+        if config_class is not None:
+            applicable = _filter_overrides(config_class, config_overrides, strategy_name)
+        else:
+            logger.warning(
+                "Could not load a config class for script '%s'; dropping override(s): %s",
+                strategy_name, list(config_overrides),
+            )
+            applicable = {}
+        return [(f"--{key}", str(value)) for key, value in applicable.items()]
+
     async def run(self, request: ScriptProcessRunRequest, config_overrides: Optional[Dict] = None) -> ScriptRunResult:
         started_at = _utc_now()
         run_id = str(uuid.uuid4())
@@ -141,10 +213,9 @@ class LocalProcessScriptBackend:
         if request.verbose:
             cmd.append("-vd")
         extra_tokens = shlex.split(request.extra_args) if request.extra_args else []
-        for key, value in (config_overrides or {}).items():
-            flag = f"--{key}"
+        for flag, value in self._override_flags(request.strategy_name, config_overrides):
             if flag not in cmd and flag not in extra_tokens:
-                cmd.extend([flag, str(value)])
+                cmd.extend([flag, value])
         cmd.extend(extra_tokens)
         if "--once" not in cmd:
             cmd.append("--once")
@@ -279,8 +350,7 @@ class ImportableScriptBackend:
         try:
             config_data = self._load_config(request.config_name)
             if config_overrides:
-                model_fields = getattr(config_class, "model_fields", {})
-                applicable = {k: v for k, v in config_overrides.items() if k in model_fields}
+                applicable = _filter_overrides(config_class, config_overrides, request.strategy_name)
                 config_data = {**config_data, **applicable}
             config = config_class(**config_data)
             script = self._instantiate_strategy(strategy_class, config)

@@ -163,9 +163,9 @@ class ActiveOrderFilterRequest(PaginationParams):
     connector_names: Optional[List[str]] = Field(default=None, description="List of connector names to filter by")
     trading_pairs: Optional[List[str]] = Field(default=None, description="List of trading pairs to filter by")
     include_exchange_orders: bool = Field(
-        default=True,
+        default=False,
         description="Also include open orders fetched live from the exchange (e.g. placed on the exchange's "
-                    "website).",
+                    "website). Uses the exchange's rate limits, so it is off by default.",
     )
 
 
