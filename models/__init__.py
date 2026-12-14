@@ -61,12 +61,15 @@ from .scripts import (
     ScriptConfig,
     ScriptConfigResponse,
     ScriptRunRequest,
+    ScriptJobRequest,
     ScriptProcessRunRequest,
     ScriptRunResult,
+    ScriptJob,
     ScriptSchedule,
     ScriptScheduleCreate,
     ScriptScheduleHistory,
     ScriptScheduleToggle,
+    ScriptScheduleNotifications,
 )
 
 
@@ -278,15 +281,18 @@ __all__ = [
     # Script models
     "Script",
     "ScriptRunRequest",
+    "ScriptJobRequest",
     "ScriptProcessRunRequest",
     "ScriptResponse",
     "ScriptConfig",
     "ScriptConfigResponse",
     "ScriptRunResult",
+    "ScriptJob",
     "ScriptSchedule",
     "ScriptScheduleCreate",
     "ScriptScheduleHistory",
     "ScriptScheduleToggle",
+    "ScriptScheduleNotifications",
     # Market data models
     "CandleData",
     "CandlesResponse",
