@@ -1,7 +1,9 @@
+import asyncio
 import logging
 import math
+import time
 
-from typing import Dict, List, Optional
+from typing import Dict, List, NamedTuple, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -215,75 +217,86 @@ async def get_active_orders(
     Get active (in-flight) orders across all or filtered accounts and connectors.
 
     This endpoint fetches real-time active orders directly from the connectors' in_flight_orders property,
-    providing current order status, fill amounts, and other live order data.
+    providing current order status, fill amounts, and other live order data. With include_exchange_orders,
+    open orders that Hummingbot isn't tracking are also fetched from the exchanges.
 
     Args:
         filter_request: JSON payload with filtering criteria
 
     Returns:
-        Paginated response with active order data and pagination metadata
+        Paginated response with active order data and pagination metadata. Connectors whose orders could not
+        be fetched, so that the list may be incomplete, are listed in pagination.failed_connectors.
 
     Raises:
         HTTPException: 500 if there's an error fetching orders
     """
     try:
         all_active_orders = []
+        failed_connectors = []
         all_connectors = connector_service.get_all_trading_connectors()
 
         # Use filter request values
         accounts_to_check = filter_request.account_names if filter_request.account_names else list(all_connectors.keys())
 
+        targets = []  # (account_name, connector_name, connector)
         for account_name in accounts_to_check:
-            if account_name in all_connectors:
-                # Filter connectors
-                connectors_to_check = (
-                    filter_request.connector_names
-                    if filter_request.connector_names
-                    else list(all_connectors[account_name].keys())
-                )
+            account_connectors = all_connectors.get(account_name, {})
+            for connector_name in filter_request.connector_names or list(account_connectors.keys()):
+                if connector_name in account_connectors:
+                    targets.append((account_name, connector_name, account_connectors[connector_name]))
 
-                for connector_name in connectors_to_check:
-                    if connector_name in all_connectors[account_name]:
-                        try:
-                            connector = all_connectors[account_name][connector_name]
-                            # Get in-flight orders directly from connector
-                            in_flight_orders = connector.in_flight_orders
+        exchange_results = [None] * len(targets)
+        if filter_request.include_exchange_orders:
+            exchange_results = await asyncio.gather(*[
+                _get_untracked_exchange_open_orders(connector, account_name, connector_name, filter_request.trading_pairs)
+                for account_name, connector_name, connector in targets
+            ])
 
-                            for client_order_id, order in in_flight_orders.items():
-                                # Apply trading pair filter if specified
-                                if filter_request.trading_pairs and order.trading_pair not in filter_request.trading_pairs:
-                                    continue
+        for (account_name, connector_name, connector), exchange_result in zip(targets, exchange_results):
+            try:
+                tracked_ids = set()
+                for client_order_id, order in connector.in_flight_orders.items():
+                    if filter_request.trading_pairs and order.trading_pair not in filter_request.trading_pairs:
+                        continue
 
-                                # Convert to standardized format to match orders search response
-                                standardized_order = _standardize_in_flight_order_response(order, account_name, connector_name)
-                                standardized_order["_cursor_id"] = client_order_id  # Use client_order_id as cursor
-                                all_active_orders.append(standardized_order)
+                    # Convert to standardized format to match orders search response
+                    standardized_order = _standardize_in_flight_order_response(order, account_name, connector_name)
+                    standardized_order["_cursor_id"] = f"{account_name}:{connector_name}:{client_order_id}"
+                    all_active_orders.append(standardized_order)
+                    tracked_ids.update(_order_ids(client_order_id, order.exchange_order_id))
 
-                        except Exception as e:
-                            # Log error but continue with other connectors
-                            import logging
+                if exchange_result is None:
+                    continue
+                if exchange_result.error:
+                    raise RuntimeError(exchange_result.error)
+                for raw_order in exchange_result.orders:
+                    if tracked_ids & _order_ids(raw_order.get("client_order_id"), raw_order.get("exchange_order_id")):
+                        continue
+                    all_active_orders.append(
+                        _standardize_exchange_order_response(raw_order, account_name, connector_name)
+                    )
 
-                            logger.warning(f"Failed to get active orders for {account_name}/{connector_name}: {e}")
+            except Exception as e:
+                logger.warning(f"Failed to get active orders for {account_name}/{connector_name}: {e}")
+                failed_connectors.append({
+                    "account_name": account_name,
+                    "connector_name": connector_name,
+                    "error": str(e),
+                })
 
         # Sort by cursor_id for consistent pagination
-        all_active_orders.sort(key=lambda x: x.get("_cursor_id", ""))
+        all_active_orders.sort(key=lambda x: x["_cursor_id"])
 
-        # Apply cursor-based pagination
-        start_index = 0
+        remaining_orders = all_active_orders
         if filter_request.cursor:
-            # Find the order after the cursor
-            for i, order in enumerate(all_active_orders):
-                if order.get("_cursor_id") == filter_request.cursor:
-                    start_index = i + 1
-                    break
+            remaining_orders = [order for order in all_active_orders if order["_cursor_id"] > filter_request.cursor]
 
         # Get page of results
-        end_index = start_index + filter_request.limit
-        page_orders = all_active_orders[start_index:end_index]
+        page_orders = remaining_orders[:filter_request.limit]
 
         # Determine next cursor and has_more
-        has_more = end_index < len(all_active_orders)
-        next_cursor = page_orders[-1].get("_cursor_id") if page_orders and has_more else None
+        has_more = len(remaining_orders) > filter_request.limit
+        next_cursor = page_orders[-1]["_cursor_id"] if page_orders and has_more else None
 
         # Clean up cursor_id from response data
         for order in page_orders:
@@ -296,6 +309,7 @@ async def get_active_orders(
                 "has_more": has_more,
                 "next_cursor": next_cursor,
                 "total_count": len(all_active_orders),
+                "failed_connectors": failed_connectors,
             },
         )
 
@@ -758,6 +772,172 @@ async def get_funding_payments(
         raise HTTPException(status_code=500, detail=f"Error fetching funding payments: {str(e)}")
 
 
+EXCHANGE_OPEN_ORDERS_TIMEOUT = 10  
+EXCHANGE_OPEN_ORDERS_CACHE_TTL = 5
+
+
+class _ExchangeOpenOrders(NamedTuple):
+    fetched_at: float
+    orders: List[dict]
+    error: Optional[str] = None
+
+
+_exchange_open_orders_tasks: Dict[tuple, asyncio.Task] = {}
+
+
+def _to_iso_timestamp(value) -> Optional[str]:
+    """Exchange timestamps come as epoch seconds, epoch milliseconds or ISO strings."""
+    from datetime import datetime, timezone
+
+    if value in (None, ""):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return value
+    try:
+        seconds = float(value) / 1000 if float(value) > 1e11 else float(value)
+        return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _order_ids(*ids) -> set:
+    """The given order ids as strings, without the missing ones."""
+    return {str(order_id) for order_id in ids if order_id}
+
+
+def _is_same_order(raw_order: dict, order) -> bool:
+    """Whether an order listed by the exchange looks like the given in-flight order, judging by everything but its ids."""
+    def matches(raw_value, value) -> bool:
+        if value is None or math.isnan(value):  # e.g. the price of a market order
+            return True
+        return math.isclose(float(raw_value or 0), float(value), rel_tol=1e-9)
+
+    return (
+        raw_order.get("trading_pair") == order.trading_pair
+        and str(raw_order.get("trade_type") or "").upper() == order.trade_type.name
+        and matches(raw_order.get("price"), order.price)
+        and matches(raw_order.get("amount"), order.amount)
+    )
+
+
+def _filter_untracked_orders(raw_orders, in_flight_orders: dict, trading_pairs: Optional[List[str]]) -> List[dict]:
+    """Keep the orders listed by the exchange that aren't among Hummingbot's in-flight orders."""
+    tracked_ids = set()
+    orders_being_placed = []
+    for client_order_id, order in in_flight_orders.items():
+        tracked_ids |= _order_ids(client_order_id, order.exchange_order_id)
+        if not order.exchange_order_id and not order.is_done:
+            orders_being_placed.append(order)
+
+    untracked = []
+    for raw_order in raw_orders or []:
+        if not isinstance(raw_order, dict):
+            continue
+        if trading_pairs and raw_order.get("trading_pair") not in trading_pairs:
+            continue
+        if tracked_ids & _order_ids(raw_order.get("client_order_id"), raw_order.get("exchange_order_id")):
+            continue
+        placing = next((order for order in orders_being_placed if _is_same_order(raw_order, order)), None)
+        if placing is not None:
+            orders_being_placed.remove(placing)
+            continue
+        untracked.append(raw_order)
+    return untracked
+
+
+async def _list_exchange_open_orders(connector, trading_pairs: Optional[List[str]]) -> List[dict]:
+    """Call the connector's get_all_open_orders, leaving out trading pairs that the exchange doesn't have."""
+    try:
+        return await connector.get_all_open_orders(trading_pairs=trading_pairs)
+    except KeyError:
+        if not trading_pairs or not connector.trading_pair_symbol_map_ready():
+            raise
+        known_pairs = []
+        for trading_pair in trading_pairs:
+            try:
+                await connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+                known_pairs.append(trading_pair)
+            except KeyError:
+                pass
+        if len(known_pairs) == len(trading_pairs):
+            raise
+        return await connector.get_all_open_orders(trading_pairs=known_pairs) if known_pairs else []
+
+
+async def _fetch_untracked_exchange_open_orders(connector, account_name: str, connector_name: str,
+                                                trading_pairs: Optional[List[str]]) -> _ExchangeOpenOrders:
+    """Fetch the open orders from the exchange. Errors are returned in the result instead of raised."""
+    try:
+        in_flight_orders = dict(connector.in_flight_orders)
+        raw_orders = await asyncio.wait_for(_list_exchange_open_orders(connector, trading_pairs),
+                                            timeout=EXCHANGE_OPEN_ORDERS_TIMEOUT)
+        in_flight_orders.update(connector.in_flight_orders)
+        return _ExchangeOpenOrders(time.monotonic(), _filter_untracked_orders(raw_orders, in_flight_orders, trading_pairs))
+    except asyncio.TimeoutError:
+        error = f"Timed out fetching exchange open orders after {EXCHANGE_OPEN_ORDERS_TIMEOUT}s"
+    except Exception as e:
+        error = f"Failed to fetch exchange open orders: {type(e).__name__}: {e}"[:300]
+    logger.warning(f"{account_name}/{connector_name}: {error}")
+    return _ExchangeOpenOrders(time.monotonic(), [], error)
+
+
+async def _get_untracked_exchange_open_orders(connector, account_name: str, connector_name: str,
+                                              trading_pairs: Optional[List[str]]) -> Optional[_ExchangeOpenOrders]:
+    """
+    Open orders listed live by the exchange that Hummingbot isn't tracking, e.g. orders placed on the
+    exchange's website or app. Cached for a few seconds to spare the rate limits shared with the bots.
+
+    Returns None when the connector can't list them, or can't without trading pairs and none are given.
+    """
+    if not callable(getattr(connector, "get_all_open_orders", None)):
+        return None
+    if not trading_pairs and not getattr(connector, "supports_all_open_orders_without_pair", False):
+        return None
+
+    now = time.monotonic()
+    for key, task in list(_exchange_open_orders_tasks.items()):
+        if task.done() and (task.cancelled() or now - task.result().fetched_at > EXCHANGE_OPEN_ORDERS_CACHE_TTL):
+            del _exchange_open_orders_tasks[key]
+
+    key = (account_name, connector_name, id(connector), tuple(sorted(set(trading_pairs or []))))
+    if key not in _exchange_open_orders_tasks:
+        _exchange_open_orders_tasks[key] = asyncio.create_task(
+            _fetch_untracked_exchange_open_orders(connector, account_name, connector_name, trading_pairs)
+        )
+    return await asyncio.shield(_exchange_open_orders_tasks[key])
+
+
+def _standardize_exchange_order_response(raw_order: dict, account_name: str, connector_name: str) -> dict:
+    """Convert an open order listed by the exchange to the format of _standardize_in_flight_order_response."""
+    exchange_order_id = str(raw_order.get("exchange_order_id") or "")
+    client_order_id = str(raw_order.get("client_order_id") or "")
+    created_at = _to_iso_timestamp(raw_order.get("created_at"))
+    return {
+        "order_id": client_order_id or exchange_order_id,
+        "account_name": account_name,
+        "connector_name": connector_name,
+        "trading_pair": raw_order.get("trading_pair"),
+        "trade_type": str(raw_order.get("trade_type") or "").upper(),
+        "order_type": str(raw_order.get("order_type") or "").upper(),
+        "amount": float(raw_order.get("amount") or 0),
+        "price": float(raw_order["price"]) if raw_order.get("price") else None,
+        "status": str(raw_order.get("status") or "OPEN").upper(),
+        "filled_amount": float(raw_order.get("filled_amount") or 0),
+        "average_fill_price": None,
+        "fee_paid": None,
+        "fee_currency": None,
+        "created_at": created_at,
+        "updated_at": created_at,
+        "exchange_order_id": exchange_order_id or None,
+        "error_message": None,
+        "source": "exchange",
+        "_cursor_id": f"{account_name}:{connector_name}:exchange:{exchange_order_id or client_order_id}",
+    }
+
+
 def _standardize_in_flight_order_response(order, account_name: str, connector_name: str) -> dict:
     """
     Convert a Hummingbot InFlightOrder to standardized format matching the orders search response.
@@ -816,4 +996,5 @@ def _standardize_in_flight_order_response(order, account_name: str, connector_na
         "updated_at": updated_at,
         "exchange_order_id": order.exchange_order_id,
         "error_message": None,  # InFlightOrder doesn't store error messages
+        "source": "hummingbot",
     }
