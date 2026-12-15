@@ -76,6 +76,12 @@ export INFLUXDB_ENABLED=true INFLUXDB_TOKEN=$(docker exec hummingbot-influxdb sh
 Every endpoint except `/metrics/health` answers 503 while monitoring is off. Windows are given in minutes, from 5 up
 to 4320 (3 days), with an optional `end` time (UTC).
 
+The account endpoints that draw over time (`/metrics/balances`, `/metrics/account-order-history`, `/metrics/fills`,
+`/metrics/market`) also take `seconds=` instead, from 1, for windows under 5 minutes. These send every row as written.
+Prices and balances start with the value in effect at the window's start, and a price also runs on to the window's
+end, so a line spans even a 1-second window while the account monitor is running. `/metrics/fills` and the fills in
+`/metrics/account-order-history` list each trade once (see Limits).
+
 | Group | Endpoints |
 |---|---|
 | Status | `GET /metrics/health`: monitoring on, InfluxDB reachable, the watcher's last check |
@@ -100,6 +106,10 @@ up here.
 ## Limits and security
 
 - **3 days per query.** InfluxDB 3 Core reads about 72 hours of a table in one query; longer windows get HTTP 422.
+- **A trade written again can come back twice.** An account monitor writes the last day's trades again each time it
+  starts. InfluxDB keeps one copy on disk, but InfluxDB 3 Core 3.12.2 can return both until it has saved the newer
+  one, usually within minutes. The fills queries keep one row per trade (pair, side, trade id); a new query on
+  `account_fill` needs to do the same.
 - **Retention is set once.** It's applied when the database is created. Changing it later needs a manual change in
   InfluxDB.
 - **Admin token only.** InfluxDB 3 Core has no scoped tokens, so InfluxDB listens on `127.0.0.1` only. Never publish

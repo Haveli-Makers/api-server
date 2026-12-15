@@ -5,7 +5,9 @@ Bot monitoring: reads back what bots write to InfluxDB (heartbeats, prices, orde
 in the README for the tables.
 
 Windows are given in minutes, from 5 up to 4320 (72 hours: InfluxDB 3 Core reads at most about 72 hours of a table
-in one query), and end at `end` (UTC) or now.
+in one query), and end at `end` (UTC) or now. The account endpoints that draw over time (/balances,
+/account-order-history, /fills, /market) also take `seconds` instead, from 1 up: under 5 minutes they send every row
+as written, starting with the value in effect at the window's start (see SHORT_WINDOW_S).
 """
 import re
 import time
@@ -24,6 +26,14 @@ from utils.order_segments import FILL_EVENTS, build_segments
 router = APIRouter(tags=["Bot Monitoring"], prefix="/metrics")
 
 MAX_MINUTES = 72 * 60
+MAX_SECONDS = MAX_MINUTES * 60
+# Account windows under 5 minutes send every row as written, so a line spans the window even where nothing changed:
+# prices and balances start with the row in effect at the window's start (moved to it), and prices end with the row
+# still in effect at its end. A row is in effect while it is at most this old: the account monitor writes each pair's
+# order book at least every 10 s, and every balance at each REST read (every 60 s by default).
+SHORT_WINDOW_S = 5 * 60
+MARKET_HOLD_S = 30
+BALANCE_HOLD_S = 180
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 # bot_up points further apart than this mean the watcher was not running in between.
 GAP_S = 30
@@ -37,6 +47,8 @@ def _minutes(default: int):
     return Query(default=default, ge=5, le=MAX_MINUTES, description="Window length in minutes (up to 72 hours)")
 
 
+SECONDS = Query(default=None, ge=1, le=MAX_SECONDS,
+                description="Window length in seconds, for windows under 5 minutes (1 up); replaces minutes")
 END = Query(default=None, description="End of the window (UTC); now if left out")
 EXCHANGE = Query(default=None, description="Only this exchange (for a bot that trades several markets)")
 PAIR = Query(default=None, description="Only this trading pair (for a bot that trades several markets)")
@@ -261,24 +273,38 @@ async def get_accounts(client: InfluxDBClient = Depends(get_influxdb_client)):
 
 @router.get("/balances")
 async def get_balances(account: str = ACCOUNT, exchange: str = ACCOUNT_EXCHANGE, minutes: int = _minutes(360),
-                       end: Optional[datetime] = END, client: InfluxDBClient = Depends(get_influxdb_client)):
+                       seconds: Optional[int] = SECONDS, end: Optional[datetime] = END,
+                       client: InfluxDBClient = Depends(get_influxdb_client)):
     """
     One account's balances: `latest`, what it holds now per asset (assets at zero left out), and `history`, total and
     available per asset over the window: the last value in each time bucket, since a balance is a level (an average
-    would hide a balance that dropped to zero mid-bucket).
+    would hide a balance that dropped to zero mid-bucket). Under 5 minutes, every row as written instead, starting
+    with each asset's balance at the window's start.
     """
     where = _account_filter(account, exchange)
+    length = _length(minutes, seconds)
     latest = await _query(
         client,
         "SELECT asset, total, available, time FROM (SELECT asset, total, available, time, "
         "row_number() OVER (PARTITION BY asset ORDER BY time DESC) AS newest "
         f"FROM account_balance WHERE {where} AND time > now() - INTERVAL '1 day') "
         "WHERE newest = 1 AND total > 0 ORDER BY asset")
-    history = await _query(
-        client,
-        f"SELECT date_bin(INTERVAL '{_pnl_bucket(minutes)}', time) AS time, asset, "
-        "last_value(total ORDER BY time) AS total, last_value(available ORDER BY time) AS available "
-        f"FROM account_balance WHERE {where} AND {_window(minutes, end)[0]} GROUP BY 1, 2 ORDER BY 1, 2")
+    window, start, _ = _window_seconds(length, end)
+    if length < SHORT_WINDOW_S:
+        before = await _query(
+            client,
+            "SELECT asset, total, available FROM (SELECT asset, total, available, "
+            "row_number() OVER (PARTITION BY asset ORDER BY time DESC) AS newest FROM account_balance "
+            f"WHERE {where} AND {_span_seconds(length + BALANCE_HOLD_S, length, end)}) WHERE newest = 1 ORDER BY asset")
+        rows = await _query(client, "SELECT time, asset, total, available FROM account_balance "
+                                    f"WHERE {where} AND {window} ORDER BY time, asset")
+        history = [{**row, "time": _row_time(start)} for row in before] + rows
+    else:
+        history = await _query(
+            client,
+            f"SELECT date_bin(INTERVAL '{_pnl_bucket(length / 60)}', time) AS time, asset, "
+            "last_value(total ORDER BY time) AS total, last_value(available ORDER BY time) AS available "
+            f"FROM account_balance WHERE {where} AND {window} GROUP BY 1, 2 ORDER BY 1, 2")
     return {"account": account, "exchange": exchange, "latest": latest, "history": history}
 
 
@@ -317,7 +343,8 @@ async def get_account_orders(account: str = ACCOUNT, exchange: str = ACCOUNT_EXC
 @router.get("/account-order-history")
 async def get_account_order_history(account: str = ACCOUNT, exchange: str = ACCOUNT_EXCHANGE,
                                     pair: str = Query(description="The trading pair, e.g. ETH-INR"),
-                                    minutes: int = _minutes(60), end: Optional[datetime] = END,
+                                    minutes: int = _minutes(60), seconds: Optional[int] = SECONDS,
+                                    end: Optional[datetime] = END,
                                     client: InfluxDBClient = Depends(get_influxdb_client)):
     """
     Everything the account's orders-vs-price chart needs for one pair: the price (best bid, best ask, mid), the
@@ -327,56 +354,62 @@ async def get_account_order_history(account: str = ACCOUNT, exchange: str = ACCO
     price changed or now, with how it ended. From an hour up, `sampled_every_s` is set and `orders` holds each order
     sampled on that step instead (about 360 steps a window): {"order_id", "side", "points": [[epoch s, price, amount],
     ...]}, one point per step while it was open. A busy account changes its orders far too often to send each change
-    over hours.
+    over hours. Under 5 minutes the price spans the window (see SHORT_WINDOW_S).
     """
     pair = _name(pair, "pair")
     where = f"{_account_filter(account, exchange)} AND pair = '{pair}'"
-    window, start, stop = _window(minutes, end)
+    length = _length(minutes, seconds)
+    window, start, stop = _window_seconds(length, end)
     # An order open before the window has a row from at most 30 minutes before it (its refresh row).
-    lookback_minutes = min(minutes + 35, MAX_MINUTES)
-    every = _order_step_seconds(minutes)
+    lookback = min(length + 35 * 60, MAX_SECONDS)
+    every = _order_step_seconds(length)
     segments: List[Dict] = []
     orders: List[Dict] = []
     if every is None:
         rows = await _query(client, "SELECT time, order_id, client_order_id, side, price, amount, filled, status "
-                                    f"FROM account_order WHERE {where} AND {_window(lookback_minutes, end)[0]} "
+                                    f"FROM account_order WHERE {where} AND {_window_seconds(lookback, end)[0]} "
                                     "ORDER BY time")
         segments = account_order_segments([{**row, "time": _epoch(row["time"])} for row in rows], start, stop)
-        for segment in segments:
-            segment["start"], segment["end"] = _iso_epoch(segment["start"]), _iso_epoch(segment["end"])
+        for segment in segments:  # to the millisecond: a window can be a second long
+            segment["start"], segment["end"] = _row_time(segment["start"]), _row_time(segment["end"])
     else:
         last = ", ".join(f"last_value({field} ORDER BY time) AS {field}" for field in ("price", "amount", "status"))
         # At the longest window there is no room for a lookback, and InfluxDB rejects an empty time span.
         before = (await _query(client, f"SELECT order_id, side, {last} FROM account_order WHERE {where} AND "
-                                       f"{_span(lookback_minutes, minutes, end)} GROUP BY order_id, side")
-                  if lookback_minutes > minutes else [])
+                                       f"{_span_seconds(lookback, length, end)} GROUP BY order_id, side")
+                  if lookback > length else [])
         steps = await _query(client, f"SELECT date_bin(INTERVAL '{every} seconds', time) AS step, order_id, side, "
                                      f"{last} FROM account_order WHERE {where} AND {window} GROUP BY 1, 2, 3 ORDER BY 1")
         orders = account_order_samples(before, [{**row, "step": _epoch(row["step"])} for row in steps], start, stop,
                                        every)
-    bucket = _price_bucket_seconds(minutes)
-    market = f"FROM market WHERE exchange = '{_name(exchange, 'exchange')}' AND pair = '{pair}' AND {window}"
-    if bucket is None:
-        price = await _query(client, f"SELECT time, best_bid, best_ask, mid_price {market} ORDER BY time")
+    market = f"exchange = '{_name(exchange, 'exchange')}' AND pair = '{pair}'"
+    bucket = _price_bucket_seconds(length / 60)
+    if length < SHORT_WINDOW_S:
+        price = await _market_rows(client, "best_bid, best_ask, mid_price", market, length, end)
+    elif bucket is None:
+        price = await _query(client, f"SELECT time, best_bid, best_ask, mid_price FROM market WHERE {market} AND "
+                                     f"{window} ORDER BY time")
     else:
         price = await _query(client, f"SELECT date_bin(INTERVAL '{bucket} seconds', time) AS time, "
                                      "avg(best_bid) AS best_bid, avg(best_ask) AS best_ask, avg(mid_price) AS mid_price "
-                                     f"{market} GROUP BY 1 ORDER BY 1")
-    fills = await _query(client, "SELECT time, trade_id, order_id, side, price, amount, fee "
-                                 f"FROM account_fill WHERE {where} AND {window} ORDER BY time")
+                                     f"FROM market WHERE {market} AND {window} GROUP BY 1 ORDER BY 1")
+    fills = await _query(client, f"SELECT time, trade_id, order_id, side, price, amount, fee FROM "
+                                 f"({_each_trade_once(where, window)}) ORDER BY time")
     return {"account": account, "exchange": exchange, "pair": pair, "price": price, "segments": segments,
             "orders": orders, "sampled_every_s": every, "until": _iso_epoch(stop), "fills": fills}
 
 
 @router.get("/fills")
 async def get_fills(account: str = ACCOUNT, exchange: str = ACCOUNT_EXCHANGE, minutes: int = _minutes(1440),
-                    end: Optional[datetime] = END, pair: Optional[str] = Query(default=None, description="Only this pair"),
+                    seconds: Optional[int] = SECONDS, end: Optional[datetime] = END,
+                    pair: Optional[str] = Query(default=None, description="Only this pair"),
                     limit: int = Query(default=500, ge=1, le=5000),
                     client: InfluxDBClient = Depends(get_influxdb_client)):
-    """The account's fills in the window, newest first: price, amount, quote amount and fee of each trade."""
+    """The account's fills in the window, newest first: price, amount, quote amount and fee of each trade, once each."""
     where = _account_filter(account, exchange) + (f" AND pair = '{_name(pair, 'pair')}'" if pair else "")
-    return await _query(client, f"SELECT * FROM account_fill WHERE {where} AND {_window(minutes, end)[0]} "
-                                f"ORDER BY time DESC LIMIT {limit}")
+    window = _window_seconds(_length(minutes, seconds), end)[0]
+    rows = await _query(client, f"SELECT * FROM ({_each_trade_once(where, window)}) ORDER BY time DESC LIMIT {limit}")
+    return [{key: value for key, value in row.items() if key != "copy"} for row in rows]
 
 
 # ------------------------------------------------------------------------------------------------- markets
@@ -401,19 +434,27 @@ async def get_feeds(client: InfluxDBClient = Depends(get_influxdb_client)):
 
 
 @router.get("/market")
-async def get_market(exchange: str, pair: str, minutes: int = _minutes(60), end: Optional[datetime] = END,
-                     client: InfluxDBClient = Depends(get_influxdb_client)):
-    """One market over time: best bid and ask, mid price, spread %, quote depth within 1% on each side, book age."""
+async def get_market(exchange: str, pair: str, minutes: int = _minutes(60), seconds: Optional[int] = SECONDS,
+                     end: Optional[datetime] = END, client: InfluxDBClient = Depends(get_influxdb_client)):
+    """
+    One market over time: best bid and ask, mid price, spread %, quote depth within 1% on each side, book age. Under 5
+    minutes, every row as written, spanning the window (see SHORT_WINDOW_S).
+    """
     exchange, pair = _name(exchange, "exchange"), _name(pair, "pair")
-    bucket = _price_bucket_seconds(minutes) or 1
+    market = f"exchange = '{exchange}' AND pair = '{pair}'"
+    length = _length(minutes, seconds)
+    if length < SHORT_WINDOW_S:
+        return await _market_rows(client, "best_bid, best_ask, mid_price, spread_pct, bid_depth_quote_1_0 AS "
+                                          "bid_depth_1pct, ask_depth_quote_1_0 AS ask_depth_1pct, book_age_s",
+                                  market, length, end)
+    bucket = _price_bucket_seconds(length / 60) or 1
     return await _query(
         client,
         f"SELECT date_bin(INTERVAL '{bucket} seconds', time) AS time, avg(best_bid) AS best_bid, "
         "avg(best_ask) AS best_ask, avg(mid_price) AS mid_price, "
         "avg(spread_pct) AS spread_pct, avg(bid_depth_quote_1_0) AS bid_depth_1pct, "
         "avg(ask_depth_quote_1_0) AS ask_depth_1pct, max(book_age_s) AS book_age_s "
-        f"FROM market WHERE exchange = '{exchange}' AND pair = '{pair}' AND {_window(minutes, end)[0]} "
-        "GROUP BY 1 ORDER BY 1")
+        f"FROM market WHERE {market} AND {_window_seconds(length, end)[0]} GROUP BY 1 ORDER BY 1")
 
 
 # ------------------------------------------------------------------------------------------------- helpers
@@ -489,38 +530,94 @@ def _market_filter(exchange: Optional[str], pair: Optional[str]) -> str:
             + (f" AND pair = '{_name(pair, 'pair')}'" if pair else ""))
 
 
+def _length(minutes: int, seconds: Optional[int]) -> int:
+    """A window's length in seconds: `seconds` when given, otherwise `minutes`."""
+    return seconds if seconds is not None else minutes * 60
+
+
+def _interval(seconds: int) -> str:
+    """An SQL interval, in minutes when it is whole minutes."""
+    return f"INTERVAL '{seconds // 60} minutes'" if seconds % 60 == 0 else f"INTERVAL '{seconds} seconds'"
+
+
 def _window(minutes: int, end: Optional[datetime]) -> Tuple[str, float, float]:
     """The SQL time filter, and the window's start and end as epoch seconds."""
+    return _window_seconds(minutes * 60, end)
+
+
+def _window_seconds(seconds: int, end: Optional[datetime]) -> Tuple[str, float, float]:
+    """_window for a length in seconds."""
     if end is None:
         stop = time.time()
-        return f"time > now() - INTERVAL '{minutes} minutes'", stop - minutes * 60, stop
-    end = _utc(end)
+        return f"time > now() - {_interval(seconds)}", stop - seconds, stop
+    end = _utc(end).replace(microsecond=0)  # whole seconds, as in the SQL: a window can be one second long
     stamp = end.strftime("%Y-%m-%dT%H:%M:%SZ")
-    return (f"time > to_timestamp('{stamp}') - INTERVAL '{minutes} minutes' AND time <= to_timestamp('{stamp}')",
-            end.timestamp() - minutes * 60, end.timestamp())
+    return (f"time > to_timestamp('{stamp}') - {_interval(seconds)} AND time <= to_timestamp('{stamp}')",
+            end.timestamp() - seconds, end.timestamp())
 
 
-def _pnl_bucket(minutes: int) -> str:
+def _pnl_bucket(minutes: float) -> str:
     return ("10 seconds" if minutes <= 60 else "1 minute" if minutes <= 360
             else "5 minutes" if minutes <= 1440 else "15 minutes")
 
 
-def _span(older_minutes: int, newer_minutes: int, end: Optional[datetime]) -> str:
-    """The SQL time filter from `older_minutes` up to `newer_minutes` before the window's end."""
+def _span_seconds(older: int, newer: int, end: Optional[datetime]) -> str:
+    """The SQL time filter from `older` up to `newer` seconds before the window's end."""
     if end is None:
-        return (f"time > now() - INTERVAL '{older_minutes} minutes' AND "
-                f"time <= now() - INTERVAL '{newer_minutes} minutes'")
+        return f"time > now() - {_interval(older)} AND time <= now() - {_interval(newer)}"
     stamp = _utc(end).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return (f"time > to_timestamp('{stamp}') - INTERVAL '{older_minutes} minutes' AND "
-            f"time <= to_timestamp('{stamp}') - INTERVAL '{newer_minutes} minutes'")
+    return (f"time > to_timestamp('{stamp}') - {_interval(older)} AND "
+            f"time <= to_timestamp('{stamp}') - {_interval(newer)}")
 
 
-def _order_step_seconds(minutes: int) -> Optional[int]:
+def _order_step_seconds(seconds: int) -> Optional[int]:
     """None: every order change (windows under an hour). Otherwise the sampling step: 10 s for an hour, 1 minute for
     6 hours, 4 minutes for 24 hours, 12 minutes for 3 days."""
-    if minutes < SAMPLE_ORDERS_FROM_MINUTES:
+    if seconds < SAMPLE_ORDERS_FROM_MINUTES * 60:
         return None
-    return max(5, round(minutes * 60 / ORDER_SAMPLES_PER_WINDOW))
+    return max(5, round(seconds / ORDER_SAMPLES_PER_WINDOW))
+
+
+def _each_trade_once(where: str, window: str) -> str:
+    """
+    SQL for an account's fills in a window, each trade once, with a `copy` column (always 1). An account monitor
+    writes the last day's trades again each time it starts. InfluxDB keeps one copy, but InfluxDB 3 Core (3.12.2) can
+    return both until it has saved the newer one to disk, so a trade would show twice for a few minutes.
+    """
+    return ("SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY pair, side, trade_id ORDER BY time DESC) AS copy "
+            f"FROM account_fill WHERE {where} AND {window}) WHERE copy = 1")
+
+
+async def _market_rows(client: InfluxDBClient, columns: str, market: str, seconds: int,
+                       end: Optional[datetime]) -> List[Dict]:
+    """
+    A market's rows over a short window, as written, spanning it: the row in effect at the window's start moved to the
+    start, then the rows inside it, then the last one carried on to the window's end (see SHORT_WINDOW_S). The book
+    age grows by the time a row is moved.
+    """
+    window, start, stop = _window_seconds(seconds, end)
+    before = await _query(client, f"SELECT time, {columns} FROM market WHERE {market} AND "
+                                  f"{_span_seconds(seconds + MARKET_HOLD_S, seconds, end)} ORDER BY time DESC LIMIT 1")
+    rows = await _query(client, f"SELECT time, {columns} FROM market WHERE {market} AND {window} ORDER BY time")
+    framed = [_moved(before[0], start)] if before else []
+    framed += rows
+    last = rows[-1] if rows else (before[0] if before else None)
+    if last is not None and 0 < stop - _epoch(last["time"]) <= MARKET_HOLD_S:
+        framed.append(_moved(last, stop))
+    return framed
+
+
+def _moved(row: Dict, to: float) -> Dict:
+    """A copy of a row at another time (epoch s); its book age, if it has one, grows by the move."""
+    moved = {**row, "time": _row_time(to)}
+    if row.get("book_age_s") is not None:
+        moved["book_age_s"] = row["book_age_s"] + to - _epoch(row["time"])
+    return moved
+
+
+def _row_time(value: float) -> str:
+    """Epoch seconds as InfluxDB writes a row's time (UTC, no zone), to the microsecond."""
+    return datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
 
 
 def _price_bucket_seconds(minutes: int) -> Optional[int]:

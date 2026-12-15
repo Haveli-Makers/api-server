@@ -170,10 +170,12 @@ database on startup, with data kept for 14 days.
 | `GET /metrics/balances?account=&exchange=` | One account's balances now (`latest`) and over the window (`history`) |
 | `GET /metrics/account-orders?account=&exchange=` | One account's open orders now, whoever placed them; how its monitor reads the account (`mode`: stream or rest) and how old its last REST check is |
 | `GET /metrics/account-order-history?account=&exchange=&pair=` | One account's orders on one pair over the window, for the orders-vs-price chart: price, orders and fills. Under an hour, one segment per order and price (with how it ended); from an hour up, each order sampled on a fixed step (`sampled_every_s`: 10 s for an hour, 1 min for 6 hours, 4 min for 24 hours, 12 min for 3 days), since a busy account changes its orders too often to send every change |
-| `GET /metrics/fills?account=&exchange=` | One account's fills in the window, newest first. Takes `pair=` too |
+| `GET /metrics/fills?account=&exchange=` | One account's fills in the window, newest first, each trade once. Takes `pair=` too |
 | `GET /metrics/markets`, `/metrics/feeds`, `/metrics/market` | Order book samples from account monitors: bid, ask, mid, spread, depth, book age |
 
-Windows are given in minutes, up to 72 hours, the most InfluxDB 3 Core reads in one query.
+Windows are given in minutes, up to 72 hours, the most InfluxDB 3 Core reads in one query. `/metrics/balances`,
+`/metrics/account-order-history`, `/metrics/fills` and `/metrics/market` also take `seconds=` (from 1) for windows
+under 5 minutes; see INFLUXDB_MONITORING.md.
 
 **Account monitor.** The account endpoints read what hummingbot's `account_monitor` script writes: a bot that never
 trades, run with one exchange account's keys and the same INFLUXDB_* settings as other bots. It sees the whole
