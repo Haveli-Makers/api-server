@@ -216,6 +216,18 @@ class CrossArbController(ControllerBase):
         proceeds = sell_limit * (Decimal("1") - self.fee_rate(sell_exchange) - self.config.tds_pct / Decimal("100"))
         return amount * (proceeds - cost)
 
+    def buy_cost_per_unit(self, opportunity: "Opportunity") -> Decimal:
+        """
+        What one unit of the buy really takes out of the quote balance.
+
+        Not the quoted ask: the executor prices the order slippage_ticks past it, and a venue that
+        charges its fee on top wants that too. Sizing on the bare ask asks for an order the balance
+        cannot quite cover, the venue refuses it, and with the sell already out that is a one-sided
+        trade — unwound at about −1.2% once the TDS on the sale is counted.
+        """
+        buy_limit = opportunity.ask + self._slippage(opportunity.buy_exchange, opportunity.pair)
+        return buy_limit * (Decimal("1") + self.fee_rate(opportunity.buy_exchange))
+
     def _slippage(self, exchange: str, pair: str) -> Decimal:
         """How far past the quoted price the executor prices its order (slippage_ticks)."""
         if self.config.slippage_ticks <= 0:
@@ -282,9 +294,14 @@ class CrossArbController(ControllerBase):
         Stale means the venue has not sent us anything for a while, NOT that the prices have not
         moved: a quiet book is normal here — WazirX's alt books sit unchanged for many minutes.
         Every poll bumps the snapshot id even when the prices repeat, so that is what is watched.
+
+        A venue that streams the book as diffs bumps last_diff_uid instead, and can go an hour
+        between full snapshots. Watching the snapshot id alone would call every one of its books
+        stale and block the pair outright — our own CoinDCX spot connector streams diffs now, so
+        this is a live venue, not a hypothetical one.
         """
         now = self.market_data_provider.time()
-        uid = getattr(book, "snapshot_uid", 0) or 0
+        uid = max(getattr(book, "snapshot_uid", 0) or 0, getattr(book, "last_diff_uid", 0) or 0)
         seen_uid, seen_at = self._book_seen.get((exchange, pair), (None, now))
         if seen_uid != uid:
             self._book_seen[(exchange, pair)] = (uid, now)
@@ -322,7 +339,7 @@ class CrossArbController(ControllerBase):
             ("seller's size", opportunity.ask_qty),
             ("buyer's size", opportunity.bid_qty),
             (f"not enough {quote} on {opportunity.buy_exchange}",
-             self.available(opportunity.buy_exchange, quote) / opportunity.ask),
+             self.available(opportunity.buy_exchange, quote) / self.buy_cost_per_unit(opportunity)),
             (f"not enough {base} on {opportunity.sell_exchange}",
              self.available(opportunity.sell_exchange, base)),
         ]
@@ -482,6 +499,11 @@ class CrossArbController(ControllerBase):
         # started in this same tick, for other pairs, have to come out of them too.
         budget = self.budget_left()
         room = self.cash_room()
+        # Each pair was sized against the whole balance while pricing, because an order placed in
+        # this same tick is not reserved anywhere yet. Two pairs buying on one venue would then
+        # both spend the same money: the second attempt ends INSUFFICIENT_BALANCE, or the venue
+        # refuses its leg after the other leg went out. Hold later pairs to what is left.
+        committed: Dict[Tuple[str, str], Decimal] = defaultdict(lambda: s_decimal_0)
         for pair in self.config.trading_pairs:
             if pair in self._paused_pairs:
                 # Checked here as well as when pricing: the attempt that caused the pause is only
@@ -505,6 +527,17 @@ class CrossArbController(ControllerBase):
             if best.relaxed and room + best.worst_cash < s_decimal_0:
                 self._skips[self.cash_floor_reason()] += 1
                 continue
+            base, quote = best.pair.split("-")
+            quote_needed = best.amount * self.buy_cost_per_unit(best)
+            quote_left = self.available(best.buy_exchange, quote) - committed[(best.buy_exchange, quote)]
+            base_left = self.available(best.sell_exchange, base) - committed[(best.sell_exchange, base)]
+            if quote_needed > quote_left or best.amount > base_left:
+                # Only reachable with several pairs: skip this one rather than re-size it, so the
+                # attempt that does go out is the one the prices were actually checked against.
+                self._skips[f"{best.pair}: balance already committed to another pair this tick"] += 1
+                continue
+            committed[(best.buy_exchange, quote)] += quote_needed
+            committed[(best.sell_exchange, base)] += best.amount
             budget -= best.amount_quote
             room += min(best.worst_cash, s_decimal_0)
             actions.append(self.create_action(best))
