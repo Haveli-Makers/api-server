@@ -21,6 +21,8 @@ class CredentialRequest(BaseModel):
         default=False,
         description=(
             "If True, all string values in credentials are RSA-OAEP encrypted and base64-encoded. "
+            "A value too long for one RSA block is sent as a list of such ciphertexts, one per chunk, "
+            "decrypted and joined in order."
         ),
     )
 
