@@ -68,14 +68,13 @@ def get_public_key_pem() -> str:
     ).decode()
 
 
-def decrypt_credential_value(encrypted_b64: str) -> str:
-    """Decrypt a base64-encoded RSA-OAEP encrypted credential value."""
+def _decrypt_bytes(encrypted_b64: str) -> bytes:
     private_key, _ = _load_or_create_key_pair()
     try:
         encrypted_bytes = base64.b64decode(encrypted_b64)
     except Exception:
         raise ValueError("Invalid base64 encoding in encrypted credential value")
-    decrypted = private_key.decrypt(
+    return private_key.decrypt(
         encrypted_bytes,
         padding.OAEP(
             mgf=padding.MGF1(algorithm=hashes.SHA256()),
@@ -83,15 +82,34 @@ def decrypt_credential_value(encrypted_b64: str) -> str:
             label=None,
         ),
     )
-    return decrypted.decode()
+
+
+def decrypt_credential_value(encrypted_b64: str) -> str:
+    """Decrypt a base64-encoded RSA-OAEP encrypted credential value."""
+    return _decrypt_bytes(encrypted_b64).decode()
+
+
+def decrypt_chunked_credential_value(encrypted_chunks: list) -> str:
+    """Decrypt a value sent as several RSA-OAEP ciphertexts and join the pieces.
+
+    One RSA-OAEP/SHA-256 block holds at most 190 bytes with a 2048-bit key, so a longer value
+    (e.g. several comma-separated API keys) is split into chunks by the client, each encrypted on its own.
+    Chunks are joined as bytes, so a split inside a multi-byte character is fine.
+    """
+    return b"".join(_decrypt_bytes(chunk) for chunk in encrypted_chunks).decode()
 
 
 def decrypt_credentials(credentials: dict) -> dict:
-    """Decrypt all string values in the credentials dict using RSA-OAEP."""
+    """Decrypt all string values in the credentials dict using RSA-OAEP.
+
+    A list of strings is a value too long for one RSA block, sent as chunks.
+    """
     decrypted = {}
     for key, value in credentials.items():
         if isinstance(value, str):
             decrypted[key] = decrypt_credential_value(value)
+        elif isinstance(value, list) and value and all(isinstance(chunk, str) for chunk in value):
+            decrypted[key] = decrypt_chunked_credential_value(value)
         else:
             decrypted[key] = value
     return decrypted

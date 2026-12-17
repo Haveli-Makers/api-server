@@ -70,10 +70,10 @@ def mask_credential_value(key_name: str, value: str) -> str:
     ]
 
     if any(field in lower_key for field in fully_masked_fields):
-        return "********"
+        return ",".join("********" for _ in value.split(","))
 
     if any(field in lower_key for field in partially_masked_fields):
-        return partially_mask_value(value)
+        return ",".join(partially_mask_value(part.strip()) for part in value.split(","))
 
     return value
 
