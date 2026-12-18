@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import importlib
 import inspect
 import json
@@ -9,25 +10,108 @@ import shlex
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional, Type
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Set, Type
 
 import yaml
 
 from hummingbot.client.config.config_data_types import BaseClientModel
 from hummingbot.strategy.script_strategy_base import ScriptStrategyBase
 
-from models.scripts import ScriptProcessRunRequest, ScriptRunResult, ScriptSchedule, ScriptScheduleCreate
+from models.scripts import ScriptJob, ScriptProcessRunRequest, ScriptRunResult, ScriptSchedule, ScriptScheduleCreate
+from services.email_service import (
+    NOT_CONFIGURED_MESSAGE,
+    EmailService,
+    collect_artifact_paths,
+    compose_script_run_email,
+    deletes_artifacts_after_email,
+    validate_recipients,
+)
+from services.script_jobs import NOT_SENT_RUN_UNSUCCESSFUL, PreparedScriptRun, ScriptJobManager, read_text_retry, write_text_atomic
 from utils.hummingbot_scripts import get_hummingbot_script_path
 
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 RUN_TIMEOUT_SECONDS = int(os.environ.get("SCRIPT_RUN_TIMEOUT_SECONDS", "240"))
+MAX_RUN_TIMEOUT_SECONDS = int(os.environ.get("SCRIPT_MAX_RUN_TIMEOUT_SECONDS", str(4 * 3600)))
+MAX_CONCURRENT_HEAVY_SCRIPTS = max(1, int(os.environ.get("SCRIPT_MAX_CONCURRENT_HEAVY", "1")))
+HISTORY_OUTPUT_MAX_CHARS = 1_000_000
+HISTORY_MAX_ROWS = 500
 
 logger = logging.getLogger(__name__)
 
 _io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="script-runner-io")
+
+
+@dataclass
+class ScriptRunSettings:
+    timeout_seconds: int
+    heavy: bool
+
+
+def script_run_settings(script_module: Any, config: Optional[BaseClientModel] = None) -> ScriptRunSettings:
+    """
+    Read how a script must be run from optional module attributes:
+    - RUN_TIMEOUT_SECONDS: int, run time allowed (capped at MAX_RUN_TIMEOUT_SECONDS).
+    - HEAVY_SCRIPT: bool, or callable(config) -> bool. Without a config, a callable counts as heavy.
+    """
+    timeout = getattr(script_module, "RUN_TIMEOUT_SECONDS", None) if script_module is not None else None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        timeout = RUN_TIMEOUT_SECONDS
+    timeout = int(min(timeout, MAX_RUN_TIMEOUT_SECONDS))
+
+    heavy_attr = getattr(script_module, "HEAVY_SCRIPT", False) if script_module is not None else False
+    if callable(heavy_attr):
+        if config is None:
+            heavy = True
+        else:
+            try:
+                heavy = bool(heavy_attr(config))
+            except Exception:
+                logger.warning("HEAVY_SCRIPT check failed for %s; treating the run as heavy",
+                               getattr(script_module, "__name__", "?"), exc_info=True)
+                heavy = True
+    else:
+        heavy = bool(heavy_attr)
+    return ScriptRunSettings(timeout_seconds=timeout, heavy=heavy)
+
+
+def _try_load_script_module(strategy_name: str):
+    normalized = strategy_name.removesuffix(".py").replace("-", "_")
+    for module_name in (f"hummingbot.scripts.{normalized}", f"bots.scripts.{normalized}"):
+        try:
+            return importlib.import_module(module_name)
+        except ImportError:
+            continue
+    return None
+
+
+def _compact_output(output: str) -> str:
+    """
+    Keep stored schedule history bounded. Structured results ({"rows": [...]}) keep their first
+    HISTORY_MAX_ROWS rows (scripts sort them most relevant first) plus a note; anything else is cut.
+    """
+    if output is None or len(output) <= HISTORY_OUTPUT_MAX_CHARS:
+        return output
+    try:
+        payload = json.loads(output)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict) and isinstance(payload.get("rows"), list):
+        total = len(payload["rows"])
+        payload["rows"] = payload["rows"][:HISTORY_MAX_ROWS]
+        if isinstance(payload.get("failures"), list):
+            payload["failures"] = payload["failures"][:HISTORY_MAX_ROWS]
+        summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+        where = f" Full results: {summary['csv_path']}" if summary.get("csv_path") else ""
+        warnings = payload.get("warnings") if isinstance(payload.get("warnings"), list) else []
+        payload["warnings"] = warnings + [f"History keeps the first {HISTORY_MAX_ROWS} of {total} rows.{where}"]
+        compact = json.dumps(payload, default=str)
+        if len(compact) <= HISTORY_OUTPUT_MAX_CHARS:
+            return compact
+    return output[:HISTORY_OUTPUT_MAX_CHARS] + "\n... [output truncated for history]"
 
 
 def _known_override_keys(config_class) -> set:
@@ -321,7 +405,9 @@ class ImportableScriptBackend:
         return yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
 
     @staticmethod
-    async def _run_script_once(script_instance):
+    async def _run_script_once(script_instance, wants_output_files: Optional[Callable[[], bool]] = None):
+        if wants_output_files is not None and hasattr(script_instance, "wants_output_files"):
+            script_instance.wants_output_files = wants_output_files
         for method_name in ("run_once", "fetch_and_store_spread"):
             method = getattr(script_instance, method_name, None)
             if callable(method):
@@ -331,7 +417,35 @@ class ImportableScriptBackend:
                 return result
         raise ValueError("Script does not expose run_once or fetch_and_store_spread")
 
-    async def run(self, request: ScriptProcessRunRequest, config_overrides: Optional[Dict] = None) -> Optional[ScriptRunResult]:
+    def prepare(self, script_name: str, config_data: Dict[str, Any],
+                forced_values: Optional[Dict[str, Any]] = None) -> PreparedScriptRun:
+        """
+        Validate an inline config and instantiate the script, without running it.
+
+        Raises FileNotFoundError (unknown script), pydantic.ValidationError (bad config),
+        ValueError/KeyError (script rejected its config). forced_values are applied only for
+        fields the script's config model defines (e.g. db_target).
+        """
+        script_module = self._load_script_module(script_name)
+        config_class = self._get_config_class(script_module)
+        strategy_class = self._get_strategy_class(script_module)
+        data = dict(config_data or {})
+        for key, value in (forced_values or {}).items():
+            if key in getattr(config_class, "model_fields", {}):
+                data[key] = value
+        config = config_class(**data)
+        script = self._instantiate_strategy(strategy_class, config)
+        settings = script_run_settings(script_module, config)
+        return PreparedScriptRun(
+            script_name=self._normalize_script_name(script_name),
+            config=config.model_dump(mode="json"),
+            run=lambda wants_output_files=None: self._run_script_once(script, wants_output_files),
+            timeout_seconds=settings.timeout_seconds,
+            heavy=settings.heavy,
+        )
+
+    async def run(self, request: ScriptProcessRunRequest, config_overrides: Optional[Dict] = None,
+                  wants_output_files: Optional[Callable[[], bool]] = None) -> Optional[ScriptRunResult]:
         started_at = _utc_now()
         run_id = str(uuid.uuid4())
         try:
@@ -347,7 +461,7 @@ class ImportableScriptBackend:
                 config_data = {**config_data, **applicable}
             config = config_class(**config_data)
             script = self._instantiate_strategy(strategy_class, config)
-            result = await self._run_script_once(script)
+            result = await self._run_script_once(script, wants_output_files)
             status = "success"
             return_code = 0
             output = json.dumps(result, default=str)
@@ -370,7 +484,7 @@ class ImportableScriptBackend:
 
 
 class ScriptRunnerService:
-    def __init__(self, storage_path: str = "bots/script_scheduler"):
+    def __init__(self, storage_path: str = "bots/script_scheduler", email_service: Optional[EmailService] = None):
         self.storage_path = Path(storage_path)
         self.schedules_file = self.storage_path / "schedules.json"
         self.history_path = self.storage_path / "history"
@@ -381,11 +495,75 @@ class ScriptRunnerService:
         self._running_schedule_ids: set[str] = set()
         self._task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
+        self._heavy_semaphore = asyncio.Semaphore(MAX_CONCURRENT_HEAVY_SCRIPTS)
+        # Strong references to fire-and-forget tasks: the event loop only keeps weak ones.
+        self._background_tasks: Set[asyncio.Task] = set()
+        if email_service is None:
+            from config import settings
+            email_service = EmailService(settings.email)
+        self.email = email_service
+        self.jobs = ScriptJobManager(
+            storage_path=self.storage_path / "jobs",
+            prepare=lambda name, config: self.importable_backend.prepare(
+                name, config, forced_values={"db_target": "local"}
+            ),
+            run_slot=self.run_slot,
+            run_io=_run_io,
+            notify=self._notify_job,
+        )
+
+    # ------------------------------------------------------------------ email notifications
+
+    def validate_notify_emails(self, emails: Optional[List[str]]) -> List[str]:
+        """Normalised recipients; ValueError for invalid addresses or when SMTP isn't configured."""
+        recipients = validate_recipients(emails)
+        if recipients and not self.email.configured:
+            raise ValueError(NOT_CONFIGURED_MESSAGE)
+        return recipients
+
+    async def _notify_job(self, job: ScriptJob, result: Any) -> str:
+        subject, body = compose_script_run_email(
+            script_name=job.script_name, status=job.status, source="Instant run (dashboard)",
+            started_at=job.started_at, completed_at=job.completed_at, error=job.error, result=result,
+        )
+        return await self.email.send(job.notify_emails, subject, body, collect_artifact_paths(result),
+                                     delete_after_send=deletes_artifacts_after_email(result))
+
+    async def _notify_schedule_run(self, schedule: ScriptSchedule, run: ScriptRunResult) -> str:
+        result: Any = None
+        if run.status == "success":
+            try:
+                result = json.loads(run.output)
+            except (TypeError, ValueError):
+                result = None
+        error = None if run.status == "success" else (run.output or "")[-2000:]
+        subject, body = compose_script_run_email(
+            script_name=schedule.strategy_name, status=run.status, source=f"Schedule '{schedule.name}'",
+            started_at=run.started_at, completed_at=run.completed_at, error=error, result=result,
+        )
+        return await self.email.send(schedule.notify_emails, subject, body, collect_artifact_paths(result),
+                                     delete_after_send=deletes_artifacts_after_email(result))
+
+    @contextlib.asynccontextmanager
+    async def run_slot(self, heavy: bool) -> AsyncIterator[None]:
+        """Waits for a free heavy-run slot when heavy; light runs go straight through."""
+        if not heavy:
+            yield
+            return
+        async with self._heavy_semaphore:
+            yield
+
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     async def start(self):
         self.storage_path.mkdir(parents=True, exist_ok=True)
         self.history_path.mkdir(parents=True, exist_ok=True)
         await self._load_schedules()
+        await self.jobs.start()
         self._task = asyncio.create_task(self._scheduler_loop())
 
     async def stop(self):
@@ -395,10 +573,17 @@ class ScriptRunnerService:
                 await self._task
             except asyncio.CancelledError:
                 pass
+        await self.jobs.stop()
+        pending = list(self._background_tasks)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending, timeout=10)
         await self._save_schedules()
 
     async def run_instant(
-        self, request: ScriptProcessRunRequest, config_overrides: Optional[Dict] = None
+        self, request: ScriptProcessRunRequest, config_overrides: Optional[Dict] = None,
+        wants_output_files: Optional[Callable[[], bool]] = None,
     ) -> ScriptRunResult:
         request.strategy_name = _validate_name(request.strategy_name, "strategy_name")
         if request.config_name:
@@ -406,7 +591,7 @@ class ScriptRunnerService:
         sdk_result = await self.sdk_backend.run(request, config_overrides)
         if sdk_result is not None:
             return sdk_result
-        importable_result = await self.importable_backend.run(request, config_overrides)
+        importable_result = await self.importable_backend.run(request, config_overrides, wants_output_files)
         if importable_result is not None:
             return importable_result
         return await self.local_backend.run(request, config_overrides)
@@ -415,6 +600,7 @@ class ScriptRunnerService:
         request.strategy_name = _validate_name(request.strategy_name, "strategy_name")
         if request.config_name:
             request.config_name = _validate_name(request.config_name, "config_name")
+        request.notify_emails = self.validate_notify_emails(request.notify_emails)
         async with self._lock:
             name_taken = any(
                 existing.name.strip().lower() == request.name.strip().lower()
@@ -446,6 +632,16 @@ class ScriptRunnerService:
             await self._save_schedules()
             return schedule
 
+    async def set_schedule_notify_emails(self, schedule_id: str, emails: List[str]) -> ScriptSchedule:
+        recipients = self.validate_notify_emails(emails)
+        async with self._lock:
+            schedule = self._schedules.get(schedule_id)
+            if schedule is None:
+                raise KeyError(schedule_id)
+            schedule.notify_emails = recipients
+            await self._save_schedules()
+            return schedule
+
     async def delete_schedule(self, schedule_id: str) -> Dict[str, str]:
         async with self._lock:
             if schedule_id not in self._schedules:
@@ -464,11 +660,24 @@ class ScriptRunnerService:
             self._running_schedule_ids.add(schedule_id)
         return await self._run_schedule(schedule)
 
+    async def start_schedule_now(self, schedule_id: str) -> Dict[str, str]:
+        """Like run_schedule_now, but returns at once; the result lands in the schedule's history."""
+        async with self._lock:
+            schedule = self._schedules.get(schedule_id)
+            if schedule is None:
+                raise KeyError(schedule_id)
+            if schedule_id in self._running_schedule_ids:
+                raise ValueError(f"Schedule '{schedule.name}' is already running")
+            self._running_schedule_ids.add(schedule_id)
+        self._spawn(self._run_schedule(schedule))
+        return {"schedule_id": schedule_id, "status": "started",
+                "message": f"Schedule '{schedule.name}' started; its result will appear in the run history."}
+
     async def get_history(self, schedule_id: str, limit: int = 50) -> List[ScriptRunResult]:
         history_file = self.history_path / f"{schedule_id}.json"
         if not history_file.exists():
             return []
-        data = json.loads(history_file.read_text(encoding="utf-8"))
+        data = json.loads(read_text_retry(history_file))
         return [ScriptRunResult(**item) for item in data[-limit:]][::-1]
 
     async def _scheduler_loop(self):
@@ -478,7 +687,7 @@ class ScriptRunnerService:
             for schedule in schedules:
                 if schedule.enabled and schedule.next_run_at <= now and schedule.id not in self._running_schedule_ids:
                     self._running_schedule_ids.add(schedule.id)
-                    asyncio.create_task(self._run_schedule(schedule))
+                    self._spawn(self._run_schedule(schedule))
             await asyncio.sleep(1)
 
     async def _run_schedule(self, schedule: ScriptSchedule) -> ScriptRunResult:
@@ -491,17 +700,23 @@ class ScriptRunnerService:
                 verbose=schedule.verbose,
                 extra_args=schedule.extra_args,
             )
+            settings = script_run_settings(_try_load_script_module(schedule.strategy_name))
             try:
-                result = await asyncio.wait_for(
-                    self.run_instant(
-                        request, config_overrides={"db_target": resolve_scheduled_db_target()}
-                    ),
-                    timeout=RUN_TIMEOUT_SECONDS,
-                )
+                async with self.run_slot(settings.heavy):
+                    started_at = _utc_now()  
+                    result = await asyncio.wait_for(
+                        self.run_instant(
+                            request, config_overrides={"db_target": resolve_scheduled_db_target()},
+                            wants_output_files=lambda: bool(
+                                getattr(self._schedules.get(schedule.id), "notify_emails", None)
+                            ),
+                        ),
+                        timeout=settings.timeout_seconds,
+                    )
             except Exception as exc:
                 status = "timeout" if isinstance(exc, asyncio.TimeoutError) else "failed"
                 output = (
-                    f"Run exceeded {RUN_TIMEOUT_SECONDS}s and was abandoned"
+                    f"Run exceeded {settings.timeout_seconds}s and was abandoned"
                     if isinstance(exc, asyncio.TimeoutError)
                     else str(exc)
                 )
@@ -516,6 +731,12 @@ class ScriptRunnerService:
                     output=output,
                     return_code=1,
                 )
+            recipients = list(getattr(self._schedules.get(schedule.id), "notify_emails", None) or [])
+            if recipients and result.status != "success":
+                result.email_status = NOT_SENT_RUN_UNSUCCESSFUL
+                recipients = []
+            if recipients:
+                result.email_status = "sending"
             await self._append_history(schedule.id, result)
             async with self._lock:
                 current = self._schedules.get(schedule.id)
@@ -528,6 +749,20 @@ class ScriptRunnerService:
                         next_run += interval
                     current.next_run_at = next_run
                     await self._save_schedules()
+            if recipients:
+                current = self._schedules.get(schedule.id) or schedule
+                try:
+                    result.email_status = await self._notify_schedule_run(
+                        current.model_copy(update={"notify_emails": recipients}), result
+                    )
+                except asyncio.CancelledError:
+                    result.email_status = "not sent: the API server shut down while sending"
+                    await self._set_history_email_status(schedule.id, result.run_id, result.email_status)
+                    raise
+                except Exception as exc:
+                    logger.exception("Result email for schedule %s failed", schedule.id)
+                    result.email_status = f"failed: {type(exc).__name__}: {str(exc)[:300]}"
+                await self._set_history_email_status(schedule.id, result.run_id, result.email_status)
             return result
         finally:
             self._running_schedule_ids.discard(schedule.id)
@@ -535,13 +770,32 @@ class ScriptRunnerService:
     async def _append_history(self, schedule_id: str, result: ScriptRunResult):
         await _run_io(self._append_history_sync, schedule_id, result)
 
+    async def _set_history_email_status(self, schedule_id: str, run_id: str, email_status: str):
+        try:
+            await _run_io(self._set_history_email_status_sync, schedule_id, run_id, email_status)
+        except Exception:
+            logger.exception("Could not record email status for schedule %s run %s", schedule_id, run_id)
+
+    def _set_history_email_status_sync(self, schedule_id: str, run_id: str, email_status: str):
+        history_file = self.history_path / f"{schedule_id}.json"
+        if not history_file.exists():
+            return
+        data = json.loads(read_text_retry(history_file))
+        for entry in reversed(data):
+            if entry.get("run_id") == run_id:
+                entry["email_status"] = email_status
+                write_text_atomic(history_file, json.dumps(data, indent=2))
+                return
+
     def _append_history_sync(self, schedule_id: str, result: ScriptRunResult):
         history_file = self.history_path / f"{schedule_id}.json"
         data = []
         if history_file.exists():
-            data = json.loads(history_file.read_text(encoding="utf-8"))
-        data.append(result.model_dump(mode="json"))
-        history_file.write_text(json.dumps(data[-50:], indent=2), encoding="utf-8")
+            data = json.loads(read_text_retry(history_file))
+        entry = result.model_dump(mode="json")
+        entry["output"] = _compact_output(entry.get("output"))
+        data.append(entry)
+        write_text_atomic(history_file, json.dumps(data[-50:], indent=2))
 
     async def _load_schedules(self):
         if not self.schedules_file.exists():
@@ -556,4 +810,4 @@ class ScriptRunnerService:
 
     def _save_schedules_sync(self, payload: List[Dict]):
         self.storage_path.mkdir(parents=True, exist_ok=True)
-        self.schedules_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        write_text_atomic(self.schedules_file, json.dumps(payload, indent=2))
