@@ -85,6 +85,11 @@ def _try_load_script_module(strategy_name: str):
             return importlib.import_module(module_name)
         except ImportError:
             continue
+        except Exception:
+            # A script that breaks on import (SyntaxError, module-level error, ...) must not stop the
+            # schedule: fall back to default run settings and let the run itself record the failure.
+            logger.warning("Importing %s failed; using default run settings", module_name, exc_info=True)
+            continue
     return None
 
 
