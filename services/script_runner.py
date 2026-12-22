@@ -2,11 +2,13 @@ import asyncio
 import importlib
 import inspect
 import json
+import logging
 import os
 import re
 import shlex
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Type
@@ -21,7 +23,45 @@ from utils.hummingbot_scripts import get_hummingbot_script_path
 
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
-RUN_TIMEOUT_SECONDS = 120
+RUN_TIMEOUT_SECONDS = int(os.environ.get("SCRIPT_RUN_TIMEOUT_SECONDS", "240"))
+
+logger = logging.getLogger(__name__)
+
+_io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="script-runner-io")
+
+
+def _known_override_keys(config_class) -> set:
+    """
+    The keys an override may legitimately target on a config model: each field's name and
+    its alias (if any), so an override keyed by alias isn't silently discarded.
+    """
+    keys = set()
+    for name, field in getattr(config_class, "model_fields", {}).items():
+        keys.add(name)
+        alias = getattr(field, "alias", None)
+        if alias:
+            keys.add(alias)
+    return keys
+
+
+def _filter_overrides(config_class, overrides: Dict, script_name: str) -> Dict:
+    """
+    Filter a dict of config overrides to only those keys the script's config model actually defines, 
+    so a scheduler-injected override (e.g. db_target) isn't passed to a script whose argparse doesn't 
+    define it, which would make it exit with "unrecognized arguments". Unknown keys are logged and dropped.
+    """
+    if not overrides:
+        return {}
+    known = _known_override_keys(config_class)
+    applicable = {k: v for k, v in overrides.items() if k in known}
+    dropped = [k for k in overrides if k not in known]
+    if dropped:
+        logger.warning("Ignoring unknown config override(s) for script '%s': %s", script_name, dropped)
+    return applicable
+
+
+async def _run_io(func, *args):
+    return await asyncio.get_running_loop().run_in_executor(_io_executor, func, *args)
 
 
 def _utc_now() -> datetime:
@@ -115,6 +155,45 @@ class LocalProcessScriptBackend:
                 return os.path.relpath(candidate, self.bots_path)
         return config_name
 
+    @staticmethod
+    def _try_get_config_class(strategy_name: str):
+        """
+        Best-effort load of a script's config model so overrides can be filtered to flags
+        the script's argparse actually accepts. Returns None if the module/config class
+        can't be imported (the subprocess may still run it from source).
+        """
+        normalized = strategy_name.removesuffix(".py").replace("-", "_")
+        for module_name in (f"hummingbot.scripts.{normalized}", f"bots.scripts.{normalized}"):
+            try:
+                module = importlib.import_module(module_name)
+            except ImportError:
+                continue
+            for _, cls in inspect.getmembers(module, inspect.isclass):
+                if (cls.__module__ == module.__name__ and issubclass(cls, BaseClientModel)
+                        and cls is not BaseClientModel):
+                    return cls
+        return None
+
+    def _override_flags(self, strategy_name: str, config_overrides: Optional[Dict]) -> List[tuple]:
+        """
+        Turn config overrides into (flag, value) pairs, keeping only fields the script
+        accepts so a scheduler-injected override (e.g. db_target) isn't passed to a script
+        whose argparse doesn't define it, which would make it exit with
+        "unrecognized arguments".
+        """
+        if not config_overrides:
+            return []
+        config_class = self._try_get_config_class(strategy_name)
+        if config_class is not None:
+            applicable = _filter_overrides(config_class, config_overrides, strategy_name)
+        else:
+            logger.warning(
+                "Could not load a config class for script '%s'; dropping override(s): %s",
+                strategy_name, list(config_overrides),
+            )
+            applicable = {}
+        return [(f"--{key}", str(value)) for key, value in applicable.items()]
+
     async def run(self, request: ScriptProcessRunRequest, config_overrides: Optional[Dict] = None) -> ScriptRunResult:
         started_at = _utc_now()
         run_id = str(uuid.uuid4())
@@ -127,10 +206,9 @@ class LocalProcessScriptBackend:
         if request.verbose:
             cmd.append("-vd")
         extra_tokens = shlex.split(request.extra_args) if request.extra_args else []
-        for key, value in (config_overrides or {}).items():
-            flag = f"--{key}"
+        for flag, value in self._override_flags(request.strategy_name, config_overrides):
             if flag not in cmd and flag not in extra_tokens:
-                cmd.extend([flag, str(value)])
+                cmd.extend([flag, value])
         cmd.extend(extra_tokens)
         if "--once" not in cmd:
             cmd.append("--once")
@@ -253,16 +331,20 @@ class ImportableScriptBackend:
                 return result
         raise ValueError("Script does not expose run_once or fetch_and_store_spread")
 
-    async def run(self, request: ScriptProcessRunRequest, config_overrides: Optional[Dict] = None) -> ScriptRunResult:
+    async def run(self, request: ScriptProcessRunRequest, config_overrides: Optional[Dict] = None) -> Optional[ScriptRunResult]:
         started_at = _utc_now()
         run_id = str(uuid.uuid4())
         try:
             script_module = self._load_script_module(request.strategy_name)
             config_class = self._get_config_class(script_module)
             strategy_class = self._get_strategy_class(script_module)
+        except (FileNotFoundError, ValueError, ImportError):
+            return None
+        try:
             config_data = self._load_config(request.config_name)
             if config_overrides:
-                config_data = {**config_data, **config_overrides}
+                applicable = _filter_overrides(config_class, config_overrides, request.strategy_name)
+                config_data = {**config_data, **applicable}
             config = config_class(**config_data)
             script = self._instantiate_strategy(strategy_class, config)
             result = await self._run_script_once(script)
@@ -325,7 +407,7 @@ class ScriptRunnerService:
         if sdk_result is not None:
             return sdk_result
         importable_result = await self.importable_backend.run(request, config_overrides)
-        if importable_result.status == "success":
+        if importable_result is not None:
             return importable_result
         return await self.local_backend.run(request, config_overrides)
 
@@ -401,6 +483,7 @@ class ScriptRunnerService:
 
     async def _run_schedule(self, schedule: ScriptSchedule) -> ScriptRunResult:
         try:
+            started_at = _utc_now()
             request = ScriptProcessRunRequest(
                 strategy_name=schedule.strategy_name,
                 config_name=schedule.config_name,
@@ -416,7 +499,6 @@ class ScriptRunnerService:
                     timeout=RUN_TIMEOUT_SECONDS,
                 )
             except Exception as exc:
-                now = _utc_now()
                 status = "timeout" if isinstance(exc, asyncio.TimeoutError) else "failed"
                 output = (
                     f"Run exceeded {RUN_TIMEOUT_SECONDS}s and was abandoned"
@@ -428,8 +510,8 @@ class ScriptRunnerService:
                     strategy_name=schedule.strategy_name,
                     config_name=schedule.config_name,
                     account_name=schedule.account_name,
-                    started_at=now,
-                    completed_at=now,
+                    started_at=started_at,
+                    completed_at=_utc_now(),
                     status=status,
                     output=output,
                     return_code=1,
@@ -451,7 +533,7 @@ class ScriptRunnerService:
             self._running_schedule_ids.discard(schedule.id)
 
     async def _append_history(self, schedule_id: str, result: ScriptRunResult):
-        await asyncio.to_thread(self._append_history_sync, schedule_id, result)
+        await _run_io(self._append_history_sync, schedule_id, result)
 
     def _append_history_sync(self, schedule_id: str, result: ScriptRunResult):
         history_file = self.history_path / f"{schedule_id}.json"
@@ -470,7 +552,7 @@ class ScriptRunnerService:
 
     async def _save_schedules(self):
         payload = [schedule.model_dump(mode="json") for schedule in self._schedules.values()]
-        await asyncio.to_thread(self._save_schedules_sync, payload)
+        await _run_io(self._save_schedules_sync, payload)
 
     def _save_schedules_sync(self, payload: List[Dict]):
         self.storage_path.mkdir(parents=True, exist_ok=True)
