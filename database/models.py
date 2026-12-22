@@ -438,14 +438,13 @@ class ExecutorOrder(Base):
 class ApiRequestLog(Base):
     __tablename__ = "api_request_logs"
 
-    id = Column(BigInteger, primary_key=True, index=True)
+    id = Column(BigInteger, primary_key=True)
 
     timestamp = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False, index=True)
-    user_email = Column(String, nullable=True, index=True)
-    client_ip = Column(String, nullable=True)
+    user_email = Column(String, nullable=True)
 
     method = Column(String(10), nullable=False)
-    path = Column(String, nullable=False, index=True)
+    path = Column(String, nullable=False)
     query_params = Column(Text, nullable=True)
     request_body = Column(Text, nullable=True)  
 

@@ -390,6 +390,12 @@ app.include_router(backtesting.router, dependencies=[Depends(auth_user)])
 app.include_router(archived_bots.router, dependencies=[Depends(auth_user)])
 app.include_router(executors.router, dependencies=[Depends(auth_user)])
 
+@app.get("/audit-log/stats", dependencies=[Depends(auth_user)])
+async def audit_log_stats(request: Request):
+    """Audit log writer health: rows queued, written and dropped (by reason) since startup."""
+    return request.app.state.audit_log_writer.stats()
+
+
 @app.get("/")
 async def root():
     """API root endpoint returning basic information."""
