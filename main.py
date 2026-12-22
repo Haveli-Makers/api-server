@@ -38,7 +38,7 @@ from fastapi.responses import JSONResponse
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
 
-from middleware import RequestLoggingMiddleware
+from middleware import AUTH_USER_STATE_KEY, AuditLogWriter, RequestLoggingMiddleware, resolve_audit_user
 from utils.security import BackendAPISecurity
 from services.bots_orchestrator import BotsOrchestrator
 from services.accounts_service import AccountsService
@@ -245,6 +245,11 @@ async def lifespan(app: FastAPI):
     # =========================================================================
 
     app.state.db_manager = db_manager
+    audit_log_writer = AuditLogWriter(
+        db_manager, retention_days=settings.app.audit_log_retention_days
+    )
+    audit_log_writer.start()
+    app.state.audit_log_writer = audit_log_writer
     app.state.connector_service = connector_service
     app.state.market_data_service = market_data_service
     app.state.trading_service = trading_service
@@ -289,6 +294,7 @@ async def lifespan(app: FastAPI):
     market_data_service.stop()
     await connector_service.stop_all()
     docker_service.cleanup()
+    await audit_log_writer.stop()  
     await db_manager.close()
 
     logging.info("All services stopped")
@@ -343,6 +349,7 @@ logfire.configure(send_to_logfire="if-token-present", environment=settings.app.l
 logfire.instrument_fastapi(app)
 
 def auth_user(
+    request: Request,
     credentials: Annotated[HTTPBasicCredentials, Depends(security)],
 ):
     """Authenticate user using HTTP Basic Auth"""
@@ -362,6 +369,7 @@ def auth_user(
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Basic"},
         )
+    setattr(request.state, AUTH_USER_STATE_KEY, resolve_audit_user(request, credentials.username))
     return credentials.username
 
 # Include all routers with authentication

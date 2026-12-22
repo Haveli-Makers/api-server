@@ -95,6 +95,11 @@ class AppSettings(BaseSettings):
         description="How often to update account states in minutes"
     )
 
+    audit_log_retention_days: int = Field(
+        default=30,
+        description="Delete api_request_logs rows older than this many days (0 keeps them forever)"
+    )
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
