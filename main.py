@@ -38,6 +38,7 @@ from fastapi.responses import JSONResponse
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
 
+from middleware import AUTH_USER_STATE_KEY, AuditLogWriter, RequestLoggingMiddleware, resolve_audit_user
 from utils.security import BackendAPISecurity
 from services.bots_orchestrator import BotsOrchestrator
 from services.accounts_service import AccountsService
@@ -244,6 +245,11 @@ async def lifespan(app: FastAPI):
     # =========================================================================
 
     app.state.db_manager = db_manager
+    audit_log_writer = AuditLogWriter(
+        db_manager, retention_days=settings.app.audit_log_retention_days
+    )
+    audit_log_writer.start()
+    app.state.audit_log_writer = audit_log_writer
     app.state.connector_service = connector_service
     app.state.market_data_service = market_data_service
     app.state.trading_service = trading_service
@@ -288,6 +294,7 @@ async def lifespan(app: FastAPI):
     market_data_service.stop()
     await connector_service.stop_all()
     docker_service.cleanup()
+    await audit_log_writer.stop()  
     await db_manager.close()
 
     logging.info("All services stopped")
@@ -309,6 +316,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Log tracked API requests with user, endpoint, timing, and result.
+app.add_middleware(RequestLoggingMiddleware)
 
 
 @app.exception_handler(RequestValidationError)
@@ -339,6 +349,7 @@ logfire.configure(send_to_logfire="if-token-present", environment=settings.app.l
 logfire.instrument_fastapi(app)
 
 def auth_user(
+    request: Request,
     credentials: Annotated[HTTPBasicCredentials, Depends(security)],
 ):
     """Authenticate user using HTTP Basic Auth"""
@@ -358,6 +369,7 @@ def auth_user(
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Basic"},
         )
+    setattr(request.state, AUTH_USER_STATE_KEY, resolve_audit_user(request, credentials.username))
     return credentials.username
 
 # Include all routers with authentication
@@ -377,6 +389,12 @@ app.include_router(rate_oracle.router, dependencies=[Depends(auth_user)])
 app.include_router(backtesting.router, dependencies=[Depends(auth_user)])
 app.include_router(archived_bots.router, dependencies=[Depends(auth_user)])
 app.include_router(executors.router, dependencies=[Depends(auth_user)])
+
+@app.get("/audit-log/stats", dependencies=[Depends(auth_user)])
+async def audit_log_stats(request: Request):
+    """Audit log writer health: rows queued, written and dropped (by reason) since startup."""
+    return request.app.state.audit_log_writer.stats()
+
 
 @app.get("/")
 async def root():
