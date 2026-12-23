@@ -23,9 +23,10 @@ then decided:
 
 - **Runs InfluxDB 3 Core.** It's the `influxdb` service in `docker-compose.yml`: profile `monitoring`, container
   `hummingbot-influxdb`, port `127.0.0.1:8181` only. Its admin token is created inside its volume on the first start.
-- **Creates the database.** At startup it creates `hbot` with 14-day retention, if it doesn't exist yet.
+- **Creates the database.** At startup it creates `hbot` with 14-day retention. If `hbot` exists, it sets its
+  retention: a bot's first write may have created the database, and InfluxDB then keeps data forever.
 - **Hands bots the settings.** Every bot it deploys gets `INFLUXDB_URL` (from `INFLUXDB_BOT_URL`), `INFLUXDB_TOKEN`
-  and `INFLUXDB_DATABASE`, so it writes without extra setup.
+  (from `INFLUXDB_BOT_TOKEN`, or the admin token) and `INFLUXDB_DATABASE`, so it writes without extra setup.
 - **Watches bot health** every 5 seconds (see below).
 - **Serves `/metrics`**, with the same login as the rest of the API.
 
@@ -57,6 +58,22 @@ To run the API outside Docker, export the same variables instead of using `.env`
 export INFLUXDB_ENABLED=true INFLUXDB_TOKEN=$(docker exec hummingbot-influxdb sh -c 'cat "$INFLUXDB3_ADMIN_TOKEN_FILE"' | python -c "import json,sys; print(json.load(sys.stdin)['token'])")
 ```
 
+### A token for the bots
+
+Optional. By default the bots get the API's own admin token. With a token of their own, you can revoke or replace it
+without touching the API's:
+
+1. Create it. It's shown only once:
+   ```bash
+   docker exec hummingbot-influxdb sh -c 'INFLUXDB3_AUTH_TOKEN=$(sed -nE "s/.*\"token\": *\"([^\"]+)\".*/\1/p" "$INFLUXDB3_ADMIN_TOKEN_FILE") influxdb3 create token --admin --name bots'
+   ```
+2. Add it to `.env` as `INFLUXDB_BOT_TOKEN=apiv3_...` and restart the API. Bots deployed from then on use it.
+
+To revoke it, run the same command with `influxdb3 delete token --token-name bots --yes` at the end. Bots that use it
+can't write any more; the API goes on.
+
+It has the same rights as the API's token: InfluxDB 3 Core has only admin tokens (see Limits and security).
+
 ## Settings
 
 | Variable | Default | What it does |
@@ -65,8 +82,9 @@ export INFLUXDB_ENABLED=true INFLUXDB_TOKEN=$(docker exec hummingbot-influxdb sh
 | `INFLUXDB_URL` | `http://localhost:8181` | InfluxDB as this API reaches it (Docker Compose sets `http://influxdb:8181`) |
 | `INFLUXDB_BOT_URL` | `http://localhost:8181` | InfluxDB as deployed bots reach it (they use host networking) |
 | `INFLUXDB_TOKEN` | – | The admin token, printed by `make monitoring` |
+| `INFLUXDB_BOT_TOKEN` | – | The token deployed bots get; the admin token if it is left out |
 | `INFLUXDB_DATABASE` | `hbot` | Database name |
-| `INFLUXDB_RETENTION` | `14d` | How long data is kept; applied only when the database is created |
+| `INFLUXDB_RETENTION` | `14d` | How long data is kept; applied each time the API starts |
 | `INFLUXDB_WATCHER_INTERVAL` | `5` | Seconds between health checks |
 | `INFLUXDB_PROCESS_TIMEOUT` | `20` | Seconds without a process heartbeat before a bot is down |
 | `INFLUXDB_STRATEGY_TIMEOUT` | `10` | Seconds without a strategy heartbeat before its loop is down |
@@ -110,10 +128,15 @@ up here.
   starts. InfluxDB keeps one copy on disk, but InfluxDB 3 Core 3.12.2 can return both until it has saved the newer
   one, usually within minutes. The fills queries keep one row per trade (pair, side, trade id); a new query on
   `account_fill` needs to do the same.
-- **Retention is set once.** It's applied when the database is created. Changing it later needs a manual change in
-  InfluxDB.
-- **Admin token only.** InfluxDB 3 Core has no scoped tokens, so InfluxDB listens on `127.0.0.1` only. Never publish
-  port 8181, and keep the token out of shared files.
+- **A shorter retention loses data.** `INFLUXDB_RETENTION` is applied each time the API starts, and it replaces a period
+  set by hand in InfluxDB. Data older than the new period can't be read any more.
+- **Admin tokens only.** InfluxDB 3 Core (3.12.2) has no scoped tokens, such as write-only or one database: only InfluxDB
+  3 Enterprise does. So a bot's token can also read and delete everything in InfluxDB, even one from
+  `INFLUXDB_BOT_TOKEN`. InfluxDB listens on `127.0.0.1` only: never publish port 8181, and keep the tokens out of
+  shared files.
+- **Fields appear on their first write.** InfluxDB rejects a query that names a field nobody has written yet, and leaves
+  an empty field out of a row. `level`, for example, comes only from bots that run a grid, and a market order has no
+  `price`. A new query on such a field needs `_fields_written()` in `routers/metrics.py`, or `SELECT *`.
 - **Names are checked.** Names that go into SQL (bot, account, exchange, pair) may only contain letters, digits and
   `. _ -`; anything else gets HTTP 400.
 - **No automated tests in this repo.** It was checked end to end against a real InfluxDB and the real dashboard pages,
@@ -122,7 +145,7 @@ up here.
 
 ## Files
 
-- `services/influxdb_client.py`: queries and writes; creates the database.
+- `services/influxdb_client.py`: queries and writes; creates the database and sets its retention.
 - `services/bot_health_watcher.py`: hung, down and stopped detection.
 - `routers/metrics.py`: the `/metrics` endpoints.
 - `utils/line_protocol.py`, `utils/order_segments.py`: writing rows, and turning a bot's order events into lines on

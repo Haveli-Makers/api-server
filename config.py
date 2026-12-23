@@ -88,8 +88,12 @@ class InfluxDBSettings(BaseSettings):
         description="InfluxDB URL as the bots reach it (they run with host networking)"
     )
     token: str = Field(default="", description="InfluxDB admin token (printed by `make monitoring`)")
+    bot_token: str = Field(
+        default="",
+        description="InfluxDB token given to the bots; they get the admin token if it is left out"
+    )
     database: str = Field(default="hbot", description="Database the bots write to")
-    retention: str = Field(default="14d", description="How long data is kept; set when the database is created")
+    retention: str = Field(default="14d", description="How long data is kept; applied each time the API starts")
     watcher_interval: float = Field(default=5.0, description="Seconds between bot health checks")
     process_timeout: float = Field(
         default=20.0,

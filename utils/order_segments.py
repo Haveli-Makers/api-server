@@ -16,22 +16,24 @@ def build_segments(events: List[Dict], snapshots: List[Dict], window_start: floa
                    latest_snapshot: Optional[float]) -> List[Dict]:
     """
     events:    {"time", "event" (created | partially_filled | filled | cancelled | failed | expired), "order_id",
-                "side", "price", "amount", "level", "realized_pnl" (optional)}
+                "side", "price", "amount", "level", "realized_pnl"}
     snapshots: {"order_id", "side", "price", "amount", "level", "first_seen", "last_seen"}, one row per order
-    Times are epoch seconds. Returns segments sorted by start, each with an "outcome":
-    open, filled, cancelled, failed, expired, or gone (it left the snapshots without an event).
+    Times are epoch seconds. Side, price, amount, level and realized_pnl can be missing: InfluxDB leaves an empty field
+    out of a row, and a market order, for example, has no price.
+    Returns segments sorted by start, each with an "outcome": open, filled, cancelled, failed, expired, or gone (it left
+    the snapshots without an event).
     """
     orders: Dict[str, Dict] = {}
     for snapshot in snapshots:
         orders[snapshot["order_id"]] = {
-            "order_id": snapshot["order_id"], "side": snapshot["side"], "price": snapshot["price"],
-            "amount": snapshot["amount"], "level": snapshot.get("level"), "start": snapshot["first_seen"],
+            "order_id": snapshot["order_id"], "side": snapshot.get("side"), "price": snapshot.get("price"),
+            "amount": snapshot.get("amount"), "level": snapshot.get("level"), "start": snapshot["first_seen"],
             "end": None, "outcome": None, "last_seen": snapshot["last_seen"], "realized_pnl": None,
         }
     for event in sorted(events, key=lambda e: e["time"]):
         order = orders.setdefault(event["order_id"], {
-            "order_id": event["order_id"], "side": event["side"], "price": event["price"],
-            "amount": event["amount"], "level": event.get("level"), "start": None, "end": None,
+            "order_id": event["order_id"], "side": event.get("side"), "price": event.get("price"),
+            "amount": event.get("amount"), "level": event.get("level"), "start": None, "end": None,
             "outcome": None, "last_seen": None, "realized_pnl": None,
         })
         if event["event"] == "created":

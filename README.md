@@ -127,7 +127,8 @@ data. More in `INFLUXDB_MONITORING.md`.
 2. Restart the API. Bots it deploys from then on get `INFLUXDB_URL`, `INFLUXDB_TOKEN` and `INFLUXDB_DATABASE`.
 
 InfluxDB creates its admin token on its first start and keeps it in the `influxdb-data` volume. The API creates the
-database on startup, with data kept for 14 days.
+database on startup, with data kept for 14 days. The bots can have a token of their own, which you can revoke without
+touching the API's: see "A token for the bots" in `INFLUXDB_MONITORING.md`.
 
 **How the health watcher decides**
 
@@ -147,8 +148,9 @@ database on startup, with data kept for 14 days.
 | `INFLUXDB_URL` | `http://localhost:8181` | InfluxDB as the API reaches it (Docker Compose sets `http://influxdb:8181`) |
 | `INFLUXDB_BOT_URL` | `http://localhost:8181` | InfluxDB as the bots reach it (they use host networking) |
 | `INFLUXDB_TOKEN` | | Admin token, printed by `make monitoring` |
+| `INFLUXDB_BOT_TOKEN` | | Token given to the bots; they get the admin token if it is left out |
 | `INFLUXDB_DATABASE` | `hbot` | Database the bots write to |
-| `INFLUXDB_RETENTION` | `14d` | How long data is kept; applies when the database is created |
+| `INFLUXDB_RETENTION` | `14d` | How long data is kept; applied each time the API starts. Data older than a shorter period is lost |
 | `INFLUXDB_WATCHER_INTERVAL` | `5` | Seconds between health checks |
 | `INFLUXDB_PROCESS_TIMEOUT` | `20` | Seconds without a process heartbeat before a bot is down |
 | `INFLUXDB_STRATEGY_TIMEOUT` | `10` | Seconds without a strategy heartbeat before its loop is down |

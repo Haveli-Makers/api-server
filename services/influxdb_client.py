@@ -72,17 +72,29 @@ class InfluxDBClient:
             raise InfluxDBError(f"InfluxDB write failed: {_first_line(body) or f'HTTP {status}'}")
 
     async def ensure_database(self, retention: str):
-        """Create the database with its retention period. A database that already exists is left as it is."""
-        status, body = await self._request(
-            "POST", "/api/v3/configure/database", json_body={"db": self.database, "retention_period": retention})
+        """
+        Create the database with its retention period, or set the period on a database that exists: a bot's first
+        write may have created it, which keeps data forever, or the setting may have changed since. Data older than
+        a shorter period is lost.
+        """
+        path, config = "/api/v3/configure/database", {"db": self.database, "retention_period": retention}
+        status, body = await self._request("POST", path, json_body=config)
         if status < 300:
             logger.info(f"Created InfluxDB database '{self.database}' (data kept {retention})")
-        elif status == 409:
-            logger.info(f"InfluxDB database '{self.database}' exists")
-        else:
+            return
+        if status == 409:
+            status, body = await self._request("PUT", path, json_body=config)
+            if status < 300:
+                logger.info(f"InfluxDB database '{self.database}' exists (data kept {retention})")
+                return
             _raise_if_refused(status)
-            raise InfluxDBError(f"Creating InfluxDB database '{self.database}' failed: "
-                                f"{_first_line(body) or f'HTTP {status}'}")
+            # Bots can still be watched, so this doesn't stop the health watcher.
+            logger.warning(f"Could not set the retention of InfluxDB database '{self.database}' to {retention}, so it "
+                           f"keeps the one it has: {_first_line(body) or f'HTTP {status}'}")
+            return
+        _raise_if_refused(status)
+        raise InfluxDBError(f"Creating InfluxDB database '{self.database}' failed: "
+                            f"{_first_line(body) or f'HTTP {status}'}")
 
     async def close(self):
         if self._session is not None and not self._session.closed:

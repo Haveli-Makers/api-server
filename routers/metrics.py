@@ -12,7 +12,7 @@ as written, starting with the value in effect at the window's start (see SHORT_W
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -190,13 +190,17 @@ async def get_orders(bot: str, minutes: int = _minutes(60), end: Optional[dateti
                                      "avg(best_bid) AS best_bid, avg(best_ask) AS best_ask, avg(mid_price) AS mid_price "
                                      f"FROM bot_price WHERE {where} GROUP BY 1 ORDER BY 1")
     events = await _query(client, f"SELECT * FROM order_event WHERE {where} ORDER BY time")
-    snapshots = await _query(client, "SELECT order_id, side, min(time) AS first_seen, max(time) AS last_seen, "
-                                     "avg(price) AS price, max(amount) AS amount, max(level) AS level "
-                                     f"FROM open_order WHERE {where} GROUP BY order_id, side")
+    written = await _fields_written(client, "open_order", "grid_state")
+    values = "".join(f", {function}({field}) AS {field}" for function, field in
+                     (("avg", "price"), ("max", "amount"), ("max", "level")) if ("open_order", field) in written)
+    snapshots = await _query(client, "SELECT order_id, side, min(time) AS first_seen, max(time) AS last_seen"
+                                     f"{values} FROM open_order WHERE {where} GROUP BY order_id, side")
     # One snapshot lists the open orders of every market the bot trades, so the latest one is looked up across all
     # of them: a market with nothing open writes no rows, and its last order must still count as gone.
     latest = await _query(client, f"SELECT max(time) AS t FROM open_order WHERE {bot_window}")
-    reference = await _query(client, f"SELECT time, reference_price FROM grid_state WHERE {where} ORDER BY time")
+    reference = []
+    if ("grid_state", "reference_price") in written:
+        reference = await _query(client, f"SELECT time, reference_price FROM grid_state WHERE {where} ORDER BY time")
 
     segments = build_segments(
         events=[{**event, "time": _epoch(event["time"])} for event in events],
@@ -207,8 +211,9 @@ async def get_orders(bot: str, minutes: int = _minutes(60), end: Optional[dateti
     for segment in segments:
         segment["start"] = _iso_epoch(segment["start"])
         segment["end"] = _iso_epoch(segment["end"])
-    fills = [{"time": event["time"], "order_id": event["order_id"], "side": event["side"], "price": event["price"],
-              "amount": event["amount"], "partial": event["event"] == "partially_filled", "level": event.get("level"),
+    fills = [{"time": event["time"], "order_id": event["order_id"], "side": event.get("side"),
+              "price": event.get("price"), "amount": event.get("amount"),
+              "partial": event["event"] == "partially_filled", "level": event.get("level"),
               "realized_pnl": event.get("realized_pnl")}
              for event in events if event.get("event") in FILL_EVENTS]
     return {"bot": bot, "exchange": exchange, "pair": pair, "price": price, "segments": segments, "fills": fills,
@@ -219,8 +224,8 @@ async def get_orders(bot: str, minutes: int = _minutes(60), end: Optional[dateti
 async def get_ladder(bot: str, exchange: Optional[str] = EXCHANGE, pair: Optional[str] = PAIR,
                      client: InfluxDBClient = Depends(get_influxdb_client)):
     """
-    One bot right now: the orders in its latest open-order snapshot, its price, grid state and PnL. exchange and
-    pair narrow it to one market, for a bot that trades several.
+    One bot right now: the orders in its latest open-order snapshot (highest price first, those without a price last),
+    its price, grid state and PnL. exchange and pair narrow it to one market, for a bot that trades several.
     """
     bot = _name(bot, "bot")
     market = _market_filter(exchange, pair)
@@ -234,7 +239,9 @@ async def get_ladder(bot: str, exchange: Optional[str] = EXCHANGE, pair: Optiona
         if mine:
             snapshot_age = time.time() - _epoch(mine[0]["time"])
         if time.time() - newest <= 15:  # a bot that stopped writes no snapshots, so an old one means "nothing open"
-            orders = [row for row in mine if newest - _epoch(row["time"]) < 1]
+            # InfluxDB leaves an empty field out of the row: a market order has no price.
+            orders = [{"price": None, **row} for row in mine if newest - _epoch(row["time"]) < 1]
+            orders.sort(key=lambda order: -(order["price"] or 0))
 
     async def latest(table: str, condition: str = "") -> Optional[Dict]:
         found = await _query(client, f"SELECT * FROM {table} WHERE bot = '{bot}'{condition} "
@@ -245,8 +252,8 @@ async def get_ladder(bot: str, exchange: Optional[str] = EXCHANGE, pair: Optiona
     # PnL rows carry no market, only the controller: with a market picked, use the controller whose grid trades it.
     controller = (state or {}).get("controller")
     by_controller = f" AND controller = '{controller}'" if market and controller and SAFE_NAME.match(controller) else ""
-    return {"bot": bot, "exchange": exchange, "pair": pair, "orders": sorted(orders, key=lambda order: -order["price"]),
-            "snapshot_age_s": snapshot_age, "price": await latest("bot_price", market), "state": state,
+    return {"bot": bot, "exchange": exchange, "pair": pair, "orders": orders, "snapshot_age_s": snapshot_age,
+            "price": await latest("bot_price", market), "state": state,
             "performance": await latest("controller_performance", by_controller)}
 
 
@@ -393,8 +400,8 @@ async def get_account_order_history(account: str = ACCOUNT, exchange: str = ACCO
         price = await _query(client, f"SELECT date_bin(INTERVAL '{bucket} seconds', time) AS time, "
                                      "avg(best_bid) AS best_bid, avg(best_ask) AS best_ask, avg(mid_price) AS mid_price "
                                      f"FROM market WHERE {market} AND {window} GROUP BY 1 ORDER BY 1")
-    fills = await _query(client, f"SELECT time, trade_id, order_id, side, price, amount, fee FROM "
-                                 f"({_each_trade_once(where, window)}) ORDER BY time")
+    fills = [{key: row.get(key) for key in ("time", "trade_id", "order_id", "side", "price", "amount", "fee")}
+             for row in await _query(client, f"SELECT * FROM ({_each_trade_once(where, window)}) ORDER BY time")]
     return {"account": account, "exchange": exchange, "pair": pair, "price": price, "segments": segments,
             "orders": orders, "sampled_every_s": every, "until": _iso_epoch(stop), "fills": fills}
 
@@ -472,12 +479,24 @@ async def _query(client: InfluxDBClient, sql: str) -> List[Dict]:
         raise HTTPException(status_code=502, detail=str(e))
 
 
+async def _fields_written(client: InfluxDBClient, *tables: str) -> Set[Tuple[str, str]]:
+    """
+    The (table, field) pairs written at least once. InfluxDB adds a field to a table on the first write that has it,
+    and rejects a query that names one before that: `level`, for example, comes only from bots that run a grid.
+    """
+    names = ", ".join(f"'{table}'" for table in tables)
+    rows = await _query(client, "SELECT table_name, column_name FROM information_schema.columns "
+                                f"WHERE table_name IN ({names})")
+    return {(row["table_name"], row["column_name"]) for row in rows}
+
+
 async def _uptime_segments(client: InfluxDBClient, minutes: int, end: Optional[datetime]) -> List[Dict]:
     """
     Up and down runs per bot and level. InfluxDB finds the changes itself (a window function), so a 3-day window
-    costs a few dozen rows instead of every point the watcher wrote.
+    costs a few dozen rows instead of every point the watcher wrote. A bot's last run is ongoing only if the watcher
+    still wrote about it at the window's end: it stops for a bot that stopped on purpose or has been silent for hours.
     """
-    window = _window(minutes, end)[0]
+    window, _, stop = _window(minutes, end)
     step = timedelta(seconds=settings.influxdb.watcher_interval)
     changes = await _query(
         client,
@@ -504,8 +523,9 @@ async def _uptime_segments(client: InfluxDBClient, minutes: int, end: Optional[d
             segments.append(current)
         open_segments[key] = {"bot": key[0], "level": key[1], "state": "up" if row["up"] else "down", "start": at}
     for key, current in open_segments.items():
-        current["end"] = last_seen.get(key, current["start"]) + step
-        current["ongoing"] = True
+        last = last_seen.get(key, current["start"])
+        current["end"] = last + step
+        current["ongoing"] = stop - last.timestamp() <= max(GAP_S, 2 * step.total_seconds())
         segments.append(current)
     for segment in segments:
         segment.setdefault("ongoing", False)
