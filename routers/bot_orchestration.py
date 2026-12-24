@@ -599,6 +599,10 @@ async def deploy_v2_script(
         Dictionary with creation response and instance details
     """
     logging.info(f"Creating hummingbot instance with config: {config}")
+    try:
+        docker_manager.validate_connector_accounts(config.credentials_profile, config.connector_accounts)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     response = docker_manager.create_hummingbot_instance(config)
     
     # Track bot run if deployment was successful
@@ -645,6 +649,12 @@ async def deploy_v2_controllers(
         HTTPException: 500 if deployment fails
     """
     try:
+        docker_manager.validate_connector_accounts(deployment.credentials_profile,
+                                                   deployment.connector_accounts)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    try:
         # Generate unique script config filename with timestamp
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         script_config_filename = f"{deployment.instance_name}-{timestamp}.yml"
@@ -687,7 +697,8 @@ async def deploy_v2_controllers(
             credentials_profile=deployment.credentials_profile,
             image=deployment.image,
             script="v2_with_controllers.py",
-            script_config=script_config_filename
+            script_config=script_config_filename,
+            connector_accounts=deployment.connector_accounts,
         )
         
         # Deploy the instance using the existing method

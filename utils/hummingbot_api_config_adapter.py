@@ -1,4 +1,4 @@
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from pydantic import SecretStr
@@ -8,8 +8,10 @@ class HummingbotAPIConfigAdapter(ClientConfigAdapter):
     def _encrypt_secrets(self, conf_dict: Dict[str, Any]):
         from utils.security import BackendAPISecurity
         for attr, value in conf_dict.items():
+            if value is None:
+                continue
             attr_type = self._hb_config.model_fields[attr].annotation
-            if attr_type == SecretStr:
+            if attr_type in (SecretStr, Optional[SecretStr]) or isinstance(value, SecretStr):
                 clear_text_value = value.get_secret_value() if isinstance(value, SecretStr) else value
                 conf_dict[attr] = BackendAPISecurity.secrets_manager.encrypt_secret_value(attr, clear_text_value)
 
@@ -47,7 +49,7 @@ class HummingbotAPIConfigAdapter(ClientConfigAdapter):
             value = traversal_item.value
             if isinstance(value, SecretStr):
                 value = value.get_secret_value()
-            if value == "" or BackendAPISecurity.secrets_manager is None:
+            if value is None or value == "" or BackendAPISecurity.secrets_manager is None:
                 decrypted_value = value
             else:
                 decrypted_value = BackendAPISecurity.secrets_manager.decrypt_secret_value(attr=traversal_item.attr, value=value)

@@ -3,12 +3,13 @@ import os
 import shutil
 import time
 import threading
-from typing import Dict
+from typing import Dict, Optional
 
 # Create module-specific logger
 logger = logging.getLogger(__name__)
 
 import docker
+import yaml
 from docker.errors import DockerException
 from docker.types import LogConfig
 
@@ -162,6 +163,46 @@ class DockerService:
         except DockerException as e:
             return {"success": False, "message": str(e)}
 
+    _CONTROLLER_CONNECTOR_FIELDS = ("connector_name", "exchange_a", "exchange_b")
+
+    @staticmethod
+    def validate_connector_accounts(credentials_profile: str,
+                                    connector_accounts: Optional[Dict[str, str]]) -> None:
+        for connector, account in (connector_accounts or {}).items():
+            if not account or any(c in account for c in "/\\:.") or "__" in account:
+                raise ValueError(f"Invalid account name {account!r} for {connector}.")
+            relative = f"credentials/{credentials_profile}/connectors/{connector}__{account}.yml"
+            if not fs_util.path_exists(relative):
+                raise ValueError(f"Account {account!r} for {connector} not found in profile {credentials_profile!r}.")
+            stored_connector = (fs_util.read_yaml_file(relative) or {}).get("connector")
+            if stored_connector != connector:
+                raise ValueError(f"{connector}__{account} is a {stored_connector!r} credential, not {connector!r}.")
+
+    @classmethod
+    def _point_controllers_at_accounts(cls, controller_path: str,
+                                       connector_accounts: Optional[Dict[str, str]]) -> None:
+        if not connector_accounts:
+            return
+        with open(controller_path, "r") as f:
+            data = yaml.safe_load(f) or {}
+
+        def rewrite(node):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    if key in cls._CONTROLLER_CONNECTOR_FIELDS and isinstance(value, str) \
+                            and value in connector_accounts:
+                        node[key] = f"{value}:{connector_accounts[value]}"
+                    else:
+                        rewrite(value)
+            elif isinstance(node, list):
+                for item in node:
+                    rewrite(item)
+
+        rewrite(data)
+        with open(controller_path, "w") as f:
+            yaml.safe_dump(data, f, sort_keys=False)
+        logger.info(f"{os.path.basename(controller_path)}: trading accounts {connector_accounts}")
+
     def create_hummingbot_instance(self, config: V2ScriptDeployment):
         bots_path = os.environ.get('BOTS_PATH', self.SOURCE_PATH)  # Default to 'SOURCE_PATH' if BOTS_PATH is not set
         hummingbot_scripts_path = str(get_hummingbot_scripts_path())
@@ -217,6 +258,8 @@ class DockerService:
                             if os.path.exists(source_controller_file):
                                 shutil.copy2(source_controller_file, destination_controller_file)
                                 logger.info(f"Copied controller config: {controller_file}")
+                                self._point_controllers_at_accounts(destination_controller_file,
+                                                                    config.connector_accounts)
                             else:
                                 logger.warning(f"Controller config file {controller_file} not found in {controllers_config_dir}")
                                 

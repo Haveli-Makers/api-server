@@ -102,6 +102,12 @@ class V2ScriptDeployment(BaseModel):
     script: Optional[str] = Field(default=None, description="Name of the script to run (without .py extension)")
     script_config: Optional[str] = Field(default=None, description="Name of the script configuration file (without .yml extension)")
     headless: bool = Field(default=False, description="Run in headless mode (no UI)")
+    connector_accounts: Optional[Dict[str, str]] = Field(
+        default=None,
+        description="Sub-account to trade from, per connector, e.g. {'coindcx': 'org1'} to trade coindcx "
+                    "from the profile's coindcx__org1.yml. The bot's copy of each controller config then "
+                    "names the connector coindcx:org1. Connectors not listed trade from <connector>.yml "
+                    "(the master credential).")
 
 
 class V2ControllerDeployment(BaseModel):
@@ -113,3 +119,7 @@ class V2ControllerDeployment(BaseModel):
     max_controller_drawdown_quote: Optional[float] = Field(default=None, description="Maximum allowed per-controller drawdown in quote usually USDT")
     image: str = Field(default="hummingbot/hummingbot:latest", description="Docker image for the Hummingbot instance")
     headless: bool = Field(default=False, description="Run in headless mode (no UI)")
+    connector_accounts: Optional[Dict[str, str]] = Field(
+        default=None,
+        description="Sub-account to trade from, per connector, e.g. {'coindcx': 'org1'}. "
+                    "Connectors not listed trade from <connector>.yml (the master credential).")
