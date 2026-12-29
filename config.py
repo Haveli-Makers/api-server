@@ -75,6 +75,24 @@ class GatewaySettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="GATEWAY_", extra="ignore")
 
 
+class EmailSettings(BaseSettings):
+    """SMTP settings for emailing script results. Same variable names as the dashboard's."""
+
+    host: str = Field(default="", description="SMTP server host; email is disabled when empty")
+    port: int = Field(default=587, description="SMTP port (465 = implicit TLS, otherwise STARTTLS)")
+    username: str = Field(default="", description="SMTP login")
+    password: str = Field(default="", description="SMTP password")
+    use_tls: bool = Field(default=True, description="Use TLS (STARTTLS, or SSL on port 465)")
+    from_email: str = Field(default="", description="Sender address; defaults to the username")
+    timeout: int = Field(default=120, description="SMTP connection timeout in seconds")
+
+    model_config = SettingsConfigDict(env_prefix="SMTP_", extra="ignore")
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.host and self.username and self.password)
+
+
 class AppSettings(BaseSettings):
     """Main application settings."""
     
@@ -112,6 +130,7 @@ class Settings(BaseSettings):
     security: SecuritySettings = Field(default_factory=SecuritySettings)
     aws: AWSSettings = Field(default_factory=AWSSettings)
     gateway: GatewaySettings = Field(default_factory=GatewaySettings)
+    email: EmailSettings = Field(default_factory=EmailSettings)
     app: AppSettings = Field(default_factory=AppSettings)
     
     # Direct banned_tokens field to handle env parsing

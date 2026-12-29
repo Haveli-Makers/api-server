@@ -17,12 +17,16 @@ from models import (
     Script,
     ScriptProcessRunRequest,
     ScriptRunRequest,
+    ScriptJob,
+    ScriptJobRequest,
     ScriptRunResult,
     ScriptSchedule,
     ScriptScheduleCreate,
     ScriptScheduleHistory,
+    ScriptScheduleNotifications,
     ScriptScheduleToggle,
 )
+from services.script_jobs import JobFinishedError, JobLimitError, JobNotFoundError
 from services.script_runner import ScriptRunnerService
 from utils.file_system import fs_util
 from utils.hummingbot_scripts import (
@@ -182,6 +186,9 @@ def _build_config_template(config_class: Type[BaseClientModel]) -> Dict[str, Dic
         if input_type in ("select", "multiselect") and isinstance(options, (list, tuple)):
             field_info["input_type"] = input_type
             field_info["options"] = list(options)
+        elif input_type == "emails":
+            # Recipients of the result email; the dashboard sends them as the run's notify_emails.
+            field_info["input_type"] = input_type
         template[field_name] = field_info
 
     return json.loads(json.dumps(template, default=str))
@@ -249,6 +256,94 @@ async def run_script_instant(
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/notifications/status")
+async def get_script_notifications_status(
+    script_runner: ScriptRunnerService = Depends(get_script_runner_service),
+):
+    """
+    Whether the API can email script results (SMTP configured in the API's environment).
+    """
+    return {"email_configured": script_runner.email.configured}
+
+
+@router.post("/jobs", response_model=ScriptJob, status_code=status.HTTP_202_ACCEPTED)
+async def submit_script_job(
+    request: ScriptJobRequest,
+    script_runner: ScriptRunnerService = Depends(get_script_runner_service),
+):
+    """
+    Start a script run in the background and return its job at once; poll GET /scripts/jobs/{job_id}.
+
+    The config is validated before the job is accepted (404 unknown script, 422 invalid config,
+    400 config rejected by the script or invalid email recipients). If an identical job is already
+    queued or running, that job is returned with deduplicated=true (and any new email recipients
+    added to it) instead of starting another one.
+    """
+    if not request.config:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A config is required; see GET /scripts/{request.script_name}/config/template",
+        )
+    try:
+        recipients = script_runner.validate_notify_emails(request.notify_emails)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    try:
+        return await script_runner.jobs.submit(request.script_name, dict(request.config), recipients)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"message": "Invalid script config", "errors": json.loads(exc.json())},
+        )
+    except JobLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=f"Script '{request.script_name}' could not start: {exc}")
+
+
+@router.get("/jobs", response_model=List[ScriptJob])
+async def list_script_jobs(
+    limit: int = Query(default=20, ge=1, le=100),
+    script_runner: ScriptRunnerService = Depends(get_script_runner_service),
+):
+    """
+    Most recent script jobs first, without their results.
+    """
+    return await script_runner.jobs.list(limit)
+
+
+@router.get("/jobs/{job_id}", response_model=ScriptJob)
+async def get_script_job(
+    job_id: str,
+    script_runner: ScriptRunnerService = Depends(get_script_runner_service),
+):
+    """
+    A script job's status, and its result once it succeeded.
+    """
+    try:
+        return await script_runner.jobs.get(job_id)
+    except JobNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=ScriptJob)
+async def cancel_script_job(
+    job_id: str,
+    script_runner: ScriptRunnerService = Depends(get_script_runner_service),
+):
+    """
+    Cancel a queued or running script job.
+    """
+    try:
+        return await script_runner.jobs.cancel(job_id)
+    except JobNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+    except JobFinishedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 @router.post("/schedules/", response_model=ScriptSchedule, status_code=status.HTTP_201_CREATED)
@@ -368,6 +463,14 @@ async def run_script(
         result = await _run_script_once(script)
     except HTTPException:
         raise
+    except ValueError as exc:
+        # Scripts raise ValueError for input they can't act on (e.g. a quote asset no selected
+        # exchange lists); return their message so the user can fix the selection.
+        logger.warning("Script %s rejected its input (run_id=%s): %s", normalized_script_name, run_id, exc)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Script '{normalized_script_name}' could not run: {exc}",
+        ) from exc
     except Exception as exc:
         logger.exception("Script %s failed (run_id=%s)", normalized_script_name, run_id)
         raise HTTPException(
@@ -399,6 +502,39 @@ async def run_script_schedule_now(
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/schedules/{schedule_id}/notifications", response_model=ScriptSchedule)
+async def set_script_schedule_notifications(
+    schedule_id: str,
+    request: ScriptScheduleNotifications,
+    script_runner: ScriptRunnerService = Depends(get_script_runner_service),
+):
+    """
+    Set who receives a schedule's result emails; an empty list turns them off.
+    """
+    try:
+        return await script_runner.set_schedule_notify_emails(schedule_id, request.notify_emails)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Schedule '{schedule_id}' not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/schedules/{schedule_id}/start", status_code=status.HTTP_202_ACCEPTED)
+async def start_script_schedule_now(
+    schedule_id: str,
+    script_runner: ScriptRunnerService = Depends(get_script_runner_service),
+):
+    """
+    Trigger a scheduled script now without waiting for it; the result is added to its history.
+    """
+    try:
+        return await script_runner.start_schedule_now(schedule_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Schedule '{schedule_id}' not found")
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 
 @router.get("/schedules/{schedule_id}/history", response_model=ScriptScheduleHistory)
